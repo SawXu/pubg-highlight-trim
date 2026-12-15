@@ -405,6 +405,13 @@ fn self_strict(s: &str, p: GameLanguage) -> bool {
 fn self_fuzzy(s: &str, p: GameLanguage) -> bool {
     fuzzy_re(p).is_match(s)
 }
+// The historical zone key and action cover both knockdowns and deaths.
+pub(crate) fn is_self_knock(event: &TextEvent) -> bool {
+    event.action == "knock"
+        || (event.action == "zone-downed"
+            && cached_regex!(r"(?i)倒地|擊倒|击倒|KNOCKEDOUT").is_match(&event.text))
+}
+
 fn self_zone(s: &str, p: GameLanguage) -> bool {
     match p {
         GameLanguage::ZhHans => cached_regex!(r"你在安全区外倒地了|安全区外倒地了|安全区外倒地|你因.{0,8}(?:坠落|跌落|摔落).{0,4}(?:击倒|倒地)").is_match(s),
