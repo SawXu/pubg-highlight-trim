@@ -578,6 +578,167 @@ fn source_model_and_gate_errors_are_not_clean_no_event_scans() {
     }
 }
 
+#[test]
+fn knock_event_time_backtracks_to_matching_downed_transition() {
+    struct DelayedKnockBackend {
+        downed_ranges: Vec<(f64, f64)>,
+        unknown_after: Option<f64>,
+        missing_after: Option<f64>,
+    }
+    impl ScanBackend for DelayedKnockBackend {
+        type Frame = f64;
+        fn read_frame(&mut self, sec: f64) -> Result<FrameRead<f64>, String> {
+            Ok(FrameRead {
+                frame: Some(sec),
+                seconds: 0.0,
+            })
+        }
+        fn health(&self, sec: &f64) -> Health {
+            if self.unknown_after.is_some_and(|at| *sec < at) {
+                Health::Unknown
+            } else if self.missing_after.is_some_and(|at| *sec >= at) {
+                Health::Missing
+            } else if self
+                .downed_ranges
+                .iter()
+                .any(|(start, end)| *sec >= *start && *sec < *end)
+            {
+                Health::Downed
+            } else {
+                Health::Normal
+            }
+        }
+        fn recognize(&mut self, sec: &f64, _: [f64; 4], _: u32) -> Result<Recognition, String> {
+            Ok(Recognition {
+                text: if (*sec - 36.0).abs() < 1e-6 {
+                    "Enemy以M416擊倒您"
+                } else {
+                    ""
+                }
+                .into(),
+                scores: "0.99".into(),
+                seconds: 0.0,
+                frame_seconds: 0.0,
+            })
+        }
+        fn gate(&mut self, _: &f64, _: &OcrConfig) -> Result<GateResult, String> {
+            Ok(GateResult {
+                passed: true,
+                reason: "passed".into(),
+            })
+        }
+        fn now(&mut self) -> f64 {
+            0.0
+        }
+    }
+    let config = OcrConfig {
+        scan_start: 36.0,
+        scan_end: Some(37.0),
+        priority_window: vec![],
+        coarse_step: 1.0,
+        refine_before: 6.0,
+        refine_search_step: 0.5,
+        refine_step: 0.5,
+        ..Default::default()
+    };
+    let report = detect_events(
+        &mut DelayedKnockBackend {
+            downed_ranges: vec![(30.1, 37.0)],
+            unknown_after: None,
+            missing_after: None,
+        },
+        &language_profile("zh-Hant").unwrap(),
+        37.0,
+        &[],
+        &config,
+    )
+    .unwrap();
+    let sec = report.detections[0].event_sec.unwrap();
+    assert!(
+        (30.05..=30.15).contains(&sec),
+        "expected health transition near 30.1s, got {sec}"
+    );
+    let report = detect_events(
+        &mut DelayedKnockBackend {
+            downed_ranges: vec![(30.1, 35.55), (35.85, 37.0)],
+            unknown_after: None,
+            missing_after: None,
+        },
+        &language_profile("zh-Hant").unwrap(),
+        37.0,
+        &[],
+        &config,
+    )
+    .unwrap();
+    let second_knock = report.detections[0].event_sec.unwrap();
+    assert!(
+        (35.8..=35.9).contains(&second_knock),
+        "must not cross a short recovery: {second_knock}"
+    );
+    for config in [
+        OcrConfig {
+            refine_max_frames: Some(0),
+            ..config.clone()
+        },
+        OcrConfig {
+            refine_max_seconds: Some(0.0),
+            ..config.clone()
+        },
+    ] {
+        let report = detect_events(
+            &mut DelayedKnockBackend {
+                downed_ranges: vec![(30.1, 37.0)],
+                unknown_after: None,
+                missing_after: None,
+            },
+            &language_profile("zh-Hant").unwrap(),
+            37.0,
+            &[],
+            &config,
+        )
+        .unwrap();
+        assert_eq!(
+            report.detections[0].event_sec,
+            Some(36.0),
+            "budget exhaustion must retain the text timestamp"
+        );
+    }
+    let report = detect_events(
+        &mut DelayedKnockBackend {
+            downed_ranges: vec![(30.1, 37.0)],
+            unknown_after: Some(36.0),
+            missing_after: None,
+        },
+        &language_profile("zh-Hant").unwrap(),
+        37.0,
+        &[],
+        &config,
+    )
+    .unwrap();
+    assert_eq!(
+        report.detections[0].event_sec,
+        Some(36.0),
+        "unknown health evidence must retain the text timestamp"
+    );
+    let report = detect_events(
+        &mut DelayedKnockBackend {
+            downed_ranges: vec![(30.1, 37.0)],
+            unknown_after: None,
+            missing_after: Some(35.9),
+        },
+        &language_profile("zh-Hant").unwrap(),
+        37.0,
+        &[],
+        &config,
+    )
+    .unwrap();
+    assert_eq!(
+        report.detections[0].event_sec,
+        Some(36.0),
+        "missing health evidence must retain the text timestamp"
+    );
+}
+
 fn panel_config() -> OcrConfig {
     OcrConfig {
         scan_start: 2.0,
