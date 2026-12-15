@@ -467,6 +467,74 @@ impl<B: ScanBackend, R: EventRules> Scanner<'_, B, R> {
         Ok(!knock && missing >= 2)
     }
 
+    fn refine_health_at(
+        &mut self,
+        sec: f64,
+        duration: f64,
+        cost: &mut Cost,
+        used: &mut usize,
+        started: f64,
+    ) -> Result<Option<Health>, String> {
+        if self.refine_limit(*used, started) {
+            return Ok(None);
+        }
+        *used += 1;
+        self.health_at(sec, duration, cost).map(Some)
+    }
+
+    fn self_knock_transition(
+        &mut self,
+        sec: f64,
+        duration: f64,
+        cost: &mut Cost,
+        mut used: usize,
+        started: f64,
+    ) -> Result<Option<f64>, String> {
+        let Some(Health::Downed) =
+            self.refine_health_at(sec, duration, cost, &mut used, started)?
+        else {
+            return Ok(None);
+        };
+        let earliest = (sec - self.config.refine_before).max(0.0);
+        let mut downed = sec;
+        let mut normal = None;
+        let mut probe = rounded(sec - 0.1);
+        while probe >= earliest - 1e-6 {
+            let Some(state) = self.refine_health_at(probe, duration, cost, &mut used, started)?
+            else {
+                return Ok(None);
+            };
+            match state {
+                Health::Downed => downed = probe,
+                Health::Normal => {
+                    normal = Some(probe);
+                    break;
+                }
+                Health::Missing | Health::Unknown => return Ok(None),
+            }
+            probe = rounded(probe - 0.1);
+        }
+        let Some(mut low) = normal else {
+            return Ok(None);
+        };
+        while downed - low > 0.05 {
+            let mid = rounded((low + downed) / 2.0);
+            if mid <= low + 1e-6 || mid >= downed - 1e-6 {
+                break;
+            }
+            let Some(state) = self.refine_health_at(mid, duration, cost, &mut used, started)?
+            else {
+                return Ok(None);
+            };
+            match state {
+                Health::Downed => downed = mid,
+                Health::Normal => low = mid,
+                Health::Missing | Health::Unknown => return Ok(None),
+            }
+        }
+        Ok(Some(downed))
+    }
+
     fn matching_notification(&self, text: &str, event: &TextEvent) -> bool {
         text.lines().any(|line| {
             self.rules
@@ -969,6 +1037,7 @@ pub fn detect_events<B: ScanBackend, R: EventRules>(
             }) {
                 continue;
             }
+            let refine_started = scanner.backend.now();
             let (mut event_sec, mut refined, refine_cost) = scanner.refine(sec, &event, &result)?;
             refine_count += refine_cost.sampled;
             cost.merge(&refine_cost);
@@ -989,6 +1058,19 @@ pub fn detect_events<B: ScanBackend, R: EventRules>(
                         continue;
                     }
                     (event_sec, refined, refined_event) = (sec, result.clone(), event.clone());
+                }
+            }
+            if refined_event.target == "self-death" && crate::events::is_self_knock(&refined_event)
+            {
+                let transition_sec = scanner.self_knock_transition(
+                    event_sec,
+                    duration,
+                    &mut cost,
+                    refine_cost.sampled,
+                    refine_started,
+                )?;
+                if let Some(transition_sec) = transition_sec {
+                    event_sec = transition_sec;
                 }
             }
             if seen.iter().any(|(prior, t)| {
