@@ -143,10 +143,27 @@ fn pq_and_hlg_tone_map_pixels_and_remove_hdr_metadata_with_compatible_sdr_merge(
             .map(|(a, b)| (*a as f64 - *b as f64).abs())
             .sum::<f64>()
             / sdr_pixels.len() as f64;
-        assert!(
-            mean_difference > 10.,
-            "not a real tone map: {mean_difference}"
-        );
+        if transfer == "smpte2084" {
+            assert!(
+                mean_difference > 10.,
+                "not a real PQ tone map: {mean_difference}"
+            );
+        } else {
+            // Hable on HLG is close to the encoded ramp overall. Check the
+            // opposite midtone and highlight shifts, averaging codec noise.
+            let shift = |start: usize| {
+                (start..start + 24)
+                    .map(|x| row[x] as f64 - source_pixels[32 * 256 + x] as f64)
+                    .sum::<f64>()
+                    / 24.
+            };
+            assert!(
+                shift(136) < -2. && shift(208) > 2.,
+                "HLG shifts: {} {}",
+                shift(136),
+                shift(208)
+            );
+        }
         for x in (16..256).step_by(16) {
             assert!(
                 row[x] as i16 >= row[x - 16] as i16 - 3,

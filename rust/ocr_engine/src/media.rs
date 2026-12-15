@@ -271,9 +271,20 @@ impl SourceVideoFormat {
                 .to_owned()
         };
         // HDR without gamut/matrix tags is conventionally BT.2020, not BT.709.
-        // tonemap requires linear-light floating point; changing tags alone is not conversion.
+        // Keep 100 nit linear units throughout. After linearization FFmpeg can no longer
+        // infer the PQ peak from the transfer tag and otherwise falls back to 1000 nit.
+        // Use the full PQ signal range (10000 nit), or the 1000 nit HLG reference
+        // display used by zscale. A fixed shoulder also avoids metadata-dependent jumps.
+        // Hable reserves highlight headroom; Mobius made diffuse white nearly white.
+        // Scale RGB together without the old >200 nit mix towards gray. Out-of-gamut
+        // BT.2020 colors still clip at the final BT.709 conversion.
+        let peak = if self.hdr_transfer.as_deref() == Some("smpte2084") {
+            100
+        } else {
+            10
+        };
         format!(
-            "zscale=pin={}:tin={}:min={}:rin={}:t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=mobius:desat=2,zscale=t=bt709:m=bt709:r=limited,format=yuv420p,sidedata=mode=delete",
+            "zscale=pin={}:tin={}:min={}:rin={}:t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0:peak={peak},zscale=t=bt709:m=bt709:r=limited,format=yuv420p,sidedata=mode=delete",
             color("-color_primaries", "bt2020"),
             self.hdr_transfer.as_deref().unwrap(),
             color("-colorspace", "bt2020nc"),
