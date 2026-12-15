@@ -86,7 +86,11 @@ fn hdr_defaults_to_real_tone_mapping_on_gpu_and_software_without_source_tags() {
                 let args = fs::read_to_string(root.join(format!("{label}-args"))).unwrap();
                 for expected in [
                     "t=linear:npl=100,format=gbrpf32le",
-                    "tonemap=tonemap=mobius",
+                    if transfer == "smpte2084" {
+                        "tonemap=tonemap=hable:desat=0:peak=100,"
+                    } else {
+                        "tonemap=tonemap=hable:desat=0:peak=10,"
+                    },
                     "sidedata=mode=delete",
                     "-pix_fmt\nyuv420p\n",
                     "-color_trc\nbt709\n",
