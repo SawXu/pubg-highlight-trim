@@ -221,8 +221,24 @@ pub enum ScanFailureKind {
     SourceUnreadable,
     Runtime,
 }
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Health {
+    Normal,
+    Downed,
+    /// A readable frame with no visible health bar.
+    Missing,
+    /// Inconclusive visual evidence, including failed frame reads.
+    Unknown,
+}
+
 pub trait ScanBackend {
     type Frame;
+    fn panel_risk(&self, _frame: &Self::Frame) -> bool {
+        false
+    }
+    fn health(&self, _frame: &Self::Frame) -> Health {
+        Health::Unknown
+    }
     /// Classification is independent of the human-readable error returned by a read.
     fn failure_kind(&self) -> ScanFailureKind {
         ScanFailureKind::Runtime
@@ -344,12 +360,16 @@ struct ReadResult {
     frame_seconds: f64,
     method: String,
     skipped_reason: String,
+    panel: bool,
 }
 struct Scanner<'a, B: ScanBackend, R: EventRules> {
     backend: &'a mut B,
     rules: &'a R,
     config: &'a OcrConfig,
     stats: OcrRuntimeStats,
+    health: BTreeMap<i64, Health>,
+    panels: BTreeSet<i64>,
+    own_probes: BTreeMap<i64, Vec<TextEvent>>,
     frames: VecDeque<(i64, B::Frame)>,
     cache: BTreeMap<(bool, i64), (String, String)>,
 }
@@ -377,12 +397,139 @@ fn normalize(text: &str) -> String {
 }
 
 impl<B: ScanBackend, R: EventRules> Scanner<'_, B, R> {
+    fn load_frame(&mut self, sec: f64, seconds: &mut f64) -> Result<bool, String> {
+        let k = key(sec.max(0.0));
+        if self.frames.iter().any(|(t, _)| *t == k) {
+            return Ok(true);
+        }
+        let read = self.backend.read_frame(sec)?;
+        *seconds += read.seconds;
+        let Some(frame) = read.frame else {
+            return Ok(false);
+        };
+        if self.backend.panel_risk(&frame) {
+            self.panels.insert(k);
+        }
+        self.frames.push_back((k, frame));
+        if self.frames.len() > self.config.decoded_frame_cache_size {
+            self.frames.pop_front();
+        }
+        Ok(true)
+    }
+
+    fn health_at(&mut self, sec: f64, duration: f64, cost: &mut Cost) -> Result<Health, String> {
+        if sec < 0.0 || sec > duration {
+            return Ok(Health::Unknown);
+        }
+        let k = key(sec);
+        if let Some(h) = self.health.get(&k) {
+            return Ok(*h);
+        }
+        let h = if self.load_frame(sec, &mut cost.frame)? {
+            let (_, frame) = self.frames.iter().find(|(t, _)| *t == k).unwrap();
+            self.backend.health(frame)
+        } else {
+            Health::Unknown
+        };
+        self.health.insert(k, h);
+        Ok(h)
+    }
+
+    fn confirm_self(
+        &mut self,
+        sec: f64,
+        duration: f64,
+        event: &TextEvent,
+        cost: &mut Cost,
+    ) -> Result<bool, String> {
+        let prior = self.health_at(sec - 0.5, duration, cost)?;
+        let knock = crate::events::is_self_knock(event);
+        if !matches!(prior, Health::Normal | Health::Downed) || (knock && prior != Health::Normal) {
+            return Ok(false);
+        }
+        let mut missing = 0;
+        for t in [sec, sec + 0.5, sec + 1.0] {
+            if t > duration {
+                break;
+            }
+            let state = self.health_at(t, duration, cost)?;
+            if knock && state == Health::Downed {
+                return Ok(true);
+            }
+            missing = if state == Health::Missing {
+                missing + 1
+            } else {
+                0
+            };
+        }
+        Ok(!knock && missing >= 2)
+    }
+
+    fn matching_notification(&self, text: &str, event: &TextEvent) -> bool {
+        text.lines().any(|line| {
+            self.rules
+                .extract(line, "own-kill", false)
+                .iter()
+                .any(|other| self.rules.same_event(other, event))
+        })
+    }
+
+    fn confirm_own(
+        &mut self,
+        sec: f64,
+        duration: f64,
+        event: &TextEvent,
+        cost: &mut Cost,
+    ) -> Result<bool, String> {
+        let k = key(sec);
+        for (&(_, t), (text, _)) in self.cache.range((false, k - 1000)..=(false, k + 1000)) {
+            if !self.panels.contains(&t) && self.matching_notification(text, event) {
+                self.stats.ocr_cache_hits += 1;
+                return Ok(true);
+            }
+        }
+        // A repeated panel may reuse new evidence, but must not restart the probe budget.
+        // Priority scans can revisit earlier times, so search both sides of this frame.
+        let window = self.config.event_dedupe_seconds.max(0.0);
+        if self
+            .own_probes
+            .range(key(sec - window)..=key(sec + window))
+            .any(|(_, events)| {
+                events
+                    .iter()
+                    .any(|prior| self.rules.same_event(prior, event))
+            })
+        {
+            return Ok(false);
+        }
+        self.own_probes.entry(k).or_default().push(event.clone());
+        for t in [sec - 1.0, sec + 0.5] {
+            if t < 0.0
+                || t > duration
+                || self.panels.contains(&key(t))
+                || self.cache.contains_key(&(false, key(t)))
+            {
+                continue;
+            }
+            let result = self.read(t, false, false, &event.target, true)?;
+            cost.add(&result);
+            if self.matching_notification(&result.text, event) {
+                return Ok(true);
+            }
+            if result.skipped_reason == "ocr-budget-exhausted" {
+                break;
+            }
+        }
+        Ok(false)
+    }
+
     fn read(
         &mut self,
         sec: f64,
         assist: bool,
         gate: bool,
         target: &str,
+        clean_only: bool,
     ) -> Result<ReadResult, String> {
         self.stats.last_skip_reason.clear();
         self.stats.last_gate_reason.clear();
@@ -390,6 +537,9 @@ impl<B: ScanBackend, R: EventRules> Scanner<'_, B, R> {
         let frame_key = key(sec.max(0.0));
         let cache_key = (assist, frame_key);
         let mut result = ReadResult::default();
+        if clean_only && self.panels.contains(&frame_key) {
+            return Ok(result);
+        }
         if let Some((text, scores)) = self.cache.get(&cache_key) {
             self.stats.ocr_cache_hits += 1;
             self.stats.last_cache_hit = true;
@@ -421,20 +571,15 @@ impl<B: ScanBackend, R: EventRules> Scanner<'_, B, R> {
                 return Ok(result);
             }
             let frame_started = self.backend.now();
-            if !self.frames.iter().any(|(k, _)| *k == frame_key) {
-                let read = self.backend.read_frame(sec)?;
-                result.frame_seconds = read.seconds;
-                let Some(frame) = read.frame else {
-                    self.stats.ocr_skipped += 1;
-                    self.stats.last_skip_reason = "frame-read-failed".into();
-                    result.method = "frame-read-failed".into();
-                    result.skipped_reason = "frame-read-failed".into();
-                    return Ok(result);
-                };
-                self.frames.push_back((frame_key, frame));
-                if self.frames.len() > self.config.decoded_frame_cache_size {
-                    self.frames.pop_front();
-                }
+            if !self.load_frame(sec, &mut result.frame_seconds)? {
+                self.stats.ocr_skipped += 1;
+                self.stats.last_skip_reason = "frame-read-failed".into();
+                result.method = "frame-read-failed".into();
+                result.skipped_reason = "frame-read-failed".into();
+                return Ok(result);
+            }
+            if clean_only && self.panels.contains(&frame_key) {
+                return Ok(result);
             }
             let frame = &self.frames.iter().find(|(k, _)| *k == frame_key).unwrap().1;
             if gate && self.config.brightness_gate && self.config.brightness_gate_mode != "none" {
@@ -471,6 +616,7 @@ impl<B: ScanBackend, R: EventRules> Scanner<'_, B, R> {
             self.cache
                 .insert(cache_key, (result.text.clone(), result.scores.clone()));
         }
+        result.panel = self.panels.contains(&frame_key);
         result.method = if assist {
             if self.rules.has_assist(&result.text) {
                 "paddle-own-kill-assist-skipped"
@@ -507,9 +653,20 @@ impl<B: ScanBackend, R: EventRules> Scanner<'_, B, R> {
         Ok(result)
     }
 
+    fn candidates(&self, result: &ReadResult, target: &str) -> Vec<TextEvent> {
+        // A second HUD row must not extend the victim name of a panel notification.
+        if result.panel && result.text.contains('\n') {
+            result
+                .text
+                .lines()
+                .flat_map(|line| self.rules.extract(line, target, false))
+                .collect()
+        } else {
+            self.rules.extract(&result.text, target, false)
+        }
+    }
     fn matches(&self, result: &ReadResult, event: &TextEvent) -> bool {
-        self.rules
-            .extract(&result.text, &event.target, false)
+        self.candidates(result, &event.target)
             .iter()
             .any(|candidate| self.rules.same_event(candidate, event))
     }
@@ -540,7 +697,7 @@ impl<B: ScanBackend, R: EventRules> Scanner<'_, B, R> {
     ) -> Result<ReadResult, String> {
         self.stats.refine_budget_used += 1;
         self.stats.refine_calls += 1;
-        let result = self.read(sec, false, false, &event.target)?;
+        let result = self.read(sec, false, false, &event.target, false)?;
         self.stats.refine_ocr_seconds += result.seconds;
         cost.add(&result);
         Ok(result)
@@ -656,7 +813,13 @@ impl<B: ScanBackend, R: EventRules> Scanner<'_, B, R> {
             }
             self.stats.assist_budget_used += 1;
             self.stats.assist_calls += 1;
-            let result = self.read(sec, true, false, &event.target)?;
+            let result = self.read(
+                sec,
+                true,
+                false,
+                &event.target,
+                self.panels.contains(&key(event_sec)),
+            )?;
             self.stats.assist_ocr_seconds += result.seconds;
             cost.add(&result);
             if self.rules.is_assist(&result.text)
@@ -737,6 +900,9 @@ pub fn detect_events<B: ScanBackend, R: EventRules>(
         rules,
         config,
         stats: OcrRuntimeStats::default(),
+        health: BTreeMap::new(),
+        panels: BTreeSet::new(),
+        own_probes: BTreeMap::new(),
         frames: VecDeque::new(),
         cache: BTreeMap::new(),
     };
@@ -769,7 +935,7 @@ pub fn detect_events<B: ScanBackend, R: EventRules>(
         if seed || config.sampling_mode != "adaptive" {
             coarse_count += 1;
         }
-        let result = scanner.read(sec, false, config.brightness_gate, &config.target)?;
+        let result = scanner.read(sec, false, config.brightness_gate, &config.target, false)?;
         cost.add(&result);
         if result.method == "opencv-no-bright-event-text" {
             gate_count += 1;
@@ -780,7 +946,7 @@ pub fn detect_events<B: ScanBackend, R: EventRules>(
         if !result.text.is_empty() {
             last = result.clone();
         }
-        let events = rules.extract(&result.text, &config.target, false);
+        let events = scanner.candidates(&result, &config.target);
         if seed && !events.is_empty() {
             for t in times(
                 config.scan_start.max(sec),
@@ -801,14 +967,28 @@ pub fn detect_events<B: ScanBackend, R: EventRules>(
             }) {
                 continue;
             }
-            let (event_sec, refined, refine_cost) = scanner.refine(sec, &event, &result)?;
+            let (mut event_sec, mut refined, refine_cost) = scanner.refine(sec, &event, &result)?;
             refine_count += refine_cost.sampled;
             cost.merge(&refine_cost);
-            let refined_event = rules
-                .extract(&refined.text, &event.target, false)
+            let mut refined_event = scanner
+                .candidates(&refined, &event.target)
                 .into_iter()
                 .find(|candidate| rules.same_event(candidate, &event))
                 .unwrap_or_else(|| event.clone());
+            if refined.panel {
+                let confirmed = if refined_event.target == "self-death" {
+                    scanner.confirm_self(event_sec, duration, &refined_event, &mut cost)?
+                } else {
+                    scanner.confirm_own(event_sec, duration, &refined_event, &mut cost)?
+                };
+                if !confirmed {
+                    if result.panel {
+                        last.method = "paddle-panel-unconfirmed".into();
+                        continue;
+                    }
+                    (event_sec, refined, refined_event) = (sec, result.clone(), event.clone());
+                }
+            }
             if seen.iter().any(|(prior, t)| {
                 (event_sec - t).abs() <= config.event_dedupe_seconds
                     && rules.same_noisy_event(&refined_event, prior)

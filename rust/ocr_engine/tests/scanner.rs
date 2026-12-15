@@ -1,10 +1,15 @@
 use pubg_ocr_engine::events::{default_language_profile, language_profile};
 use pubg_ocr_engine::scanner::{
-    detect_events, FrameRead, GateResult, OcrConfig, Recognition, ScanBackend,
+    detect_events, FrameRead, GateResult, Health, OcrConfig, Recognition, ScanBackend,
 };
 use serde::Deserialize;
 
+#[derive(Default)]
 struct RecordingBackend {
+    recognized: Vec<f64>,
+    panels: Vec<f64>,
+    states: Vec<(f64, Health)>,
+    texts: Vec<(f64, &'static str)>,
     seen: Vec<f64>,
 }
 impl ScanBackend for RecordingBackend {
@@ -16,14 +21,29 @@ impl ScanBackend for RecordingBackend {
             seconds: 0.001,
         })
     }
+    fn panel_risk(&self, frame: &f64) -> bool {
+        self.panels.contains(frame)
+    }
+    fn health(&self, frame: &f64) -> Health {
+        self.states
+            .iter()
+            .find(|(t, _)| t == frame)
+            .map_or(Health::Unknown, |(_, h)| *h)
+    }
     fn recognize(
         &mut self,
-        _frame: &f64,
+        frame: &f64,
         _roi: [f64; 4],
         _width: u32,
     ) -> Result<Recognition, String> {
+        self.recognized.push(*frame);
         Ok(Recognition {
-            text: "普通HUD文字".into(),
+            text: self
+                .texts
+                .iter()
+                .find(|(t, _)| t == frame)
+                .map_or("普通HUD文字", |(_, text)| *text)
+                .into(),
             scores: "0.990".into(),
             seconds: 0.01,
             frame_seconds: 0.0,
@@ -47,7 +67,7 @@ fn non_target_text_does_not_expand_adaptive_schedule() {
         priority_window: vec![],
         ..Default::default()
     };
-    let mut backend = RecordingBackend { seen: vec![] };
+    let mut backend = RecordingBackend::default();
     let report =
         detect_events(&mut backend, &default_language_profile(), 8.0, &[], &config).unwrap();
     assert_eq!(backend.seen, vec![0.0, 4.0, 8.0]);
@@ -418,7 +438,7 @@ fn invalid_configuration_fails_before_touching_media() {
             ..valid.clone()
         },
     ];
-    let mut backend = RecordingBackend { seen: vec![] };
+    let mut backend = RecordingBackend::default();
     for config in invalid {
         assert!(
             detect_events(&mut backend, &default_language_profile(), 8.0, &[], &config).is_err()
@@ -473,5 +493,314 @@ fn source_model_and_gate_errors_are_not_clean_no_event_scans() {
             &config,
         );
         assert_eq!(result.unwrap_err(), error);
+    }
+}
+
+fn panel_config() -> OcrConfig {
+    OcrConfig {
+        scan_start: 2.0,
+        priority_window: vec![],
+        refine_before: 0.0,
+        assist_max_frames: Some(0),
+        target: "both".into(),
+        ..Default::default()
+    }
+}
+#[test]
+fn panel_knock_requires_new_downed_state() {
+    use Health::*;
+    for (prior, after, expected) in [
+        (Normal, Normal, None),
+        (Downed, Downed, None),
+        (Unknown, Downed, None),
+        (Normal, Downed, Some(2.0)),
+    ] {
+        let mut backend = RecordingBackend {
+            panels: vec![2.0],
+            states: vec![(1.5, prior), (2.0, prior), (2.5, after)],
+            texts: vec![(2.0, "Enemy以M416擊倒您")],
+            ..Default::default()
+        };
+        let report = detect_events(
+            &mut backend,
+            &language_profile("zh-Hant").unwrap(),
+            4.0,
+            &[],
+            &panel_config(),
+        )
+        .unwrap();
+        assert_eq!(report.detections[0].event_sec, expected);
+        assert_eq!(backend.recognized, [2.0]);
+    }
+}
+
+#[test]
+fn panel_death_requires_visible_then_consecutive_missing() {
+    use Health::*;
+    for (prior, start, middle, end, expected) in [
+        (Normal, Missing, Missing, Normal, None),
+        (Normal, Normal, Missing, Missing, Some(2.0)),
+        (Downed, Downed, Missing, Missing, Some(2.0)),
+        (Missing, Missing, Missing, Missing, None),
+        (Normal, Normal, Unknown, Missing, None),
+        (Normal, Normal, Missing, Normal, None),
+    ] {
+        let mut backend = RecordingBackend {
+            panels: vec![2.0],
+            states: vec![(1.5, prior), (2.0, start), (2.5, middle), (3.0, end)],
+            texts: vec![(2.0, "Enemy以M416擊殺您")],
+            ..Default::default()
+        };
+        let report = detect_events(
+            &mut backend,
+            &language_profile("zh-Hant").unwrap(),
+            4.0,
+            &[],
+            &panel_config(),
+        )
+        .unwrap();
+        assert_eq!(report.detections[0].event_sec, expected);
+        assert_eq!(backend.recognized, [2.0]);
+    }
+}
+
+const OWN: &str = "您以M416擊殺EnemyAlpha";
+#[test]
+fn panel_own_requires_same_action_and_subject_on_clean_frame() {
+    for (first, second, panels, expected, reads) in [
+        (
+            "您以M416擊倒EnemyAlpha",
+            "您以M416擊殺Bravo",
+            vec![2.0],
+            None,
+            vec![2.0, 1.0, 2.5],
+        ),
+        (OWN, "", vec![2.0], Some(2.0), vec![2.0, 1.0]),
+        (OWN, OWN, vec![2.0, 1.0], Some(2.0), vec![2.0, 2.5]),
+        (OWN, OWN, vec![2.0, 1.0, 2.5], None, vec![2.0]),
+    ] {
+        let mut backend = RecordingBackend {
+            panels,
+            texts: vec![(2.0, OWN), (1.0, first), (2.5, second)],
+            ..Default::default()
+        };
+        let report = detect_events(
+            &mut backend,
+            &language_profile("zh-Hant").unwrap(),
+            4.0,
+            &[],
+            &panel_config(),
+        )
+        .unwrap();
+        assert_eq!(report.detections[0].event_sec, expected);
+        assert_eq!(backend.recognized, reads);
+        assert_eq!(report.stats.ocr_requests, reads.len());
+    }
+}
+
+#[test]
+fn repeated_panel_does_not_spend_more_probes_or_hide_later_clean_hit() {
+    let mut backend = RecordingBackend {
+        panels: vec![2.0, 3.0],
+        texts: vec![(2.0, OWN), (3.0, OWN), (4.0, OWN)],
+        ..Default::default()
+    };
+    let config = OcrConfig {
+        coarse_step: 1.0,
+        ..panel_config()
+    };
+    let report = detect_events(
+        &mut backend,
+        &language_profile("zh-Hant").unwrap(),
+        4.0,
+        &[],
+        &config,
+    )
+    .unwrap();
+    assert_eq!(report.detections[0].event_sec, Some(4.0));
+    assert_eq!(backend.recognized, [2.0, 1.0, 2.5, 3.0, 4.0]);
+}
+
+#[test]
+fn refined_panel_keeps_clean_coarse_knock_unless_confirmed() {
+    for (state, expected) in [(Health::Normal, 2.0), (Health::Downed, 1.0)] {
+        let mut backend = RecordingBackend {
+            panels: vec![1.0],
+            states: vec![(0.5, Health::Normal), (1.0, state)],
+            texts: vec![
+                (2.0, "Enemy以M416擊倒您"),
+                (1.0, "Enemy以M416擊倒您\nOther"),
+            ],
+            ..Default::default()
+        };
+        let config = OcrConfig {
+            refine_before: 1.0,
+            refine_search_step: 1.0,
+            ..panel_config()
+        };
+        let report = detect_events(
+            &mut backend,
+            &language_profile("zh-Hant").unwrap(),
+            4.0,
+            &[],
+            &config,
+        )
+        .unwrap();
+        assert_eq!(report.detections[0].event_sec, Some(expected));
+        assert_eq!(report.detections[0].text.contains("Other"), expected == 1.0);
+    }
+}
+
+#[test]
+fn refined_panel_reuses_clean_coarse_hit_even_at_budget_limit() {
+    let mut backend = RecordingBackend {
+        panels: vec![1.0],
+        texts: vec![(2.0, OWN), (1.0, OWN)],
+        ..Default::default()
+    };
+    let config = OcrConfig {
+        refine_before: 1.0,
+        refine_search_step: 1.0,
+        ocr_max_calls: Some(2),
+        decoded_frame_cache_size: 1,
+        ..panel_config()
+    };
+    let report = detect_events(
+        &mut backend,
+        &language_profile("zh-Hant").unwrap(),
+        4.0,
+        &[],
+        &config,
+    )
+    .unwrap();
+    assert_eq!(report.detections[0].event_sec, Some(1.0));
+    assert_eq!(backend.seen, [2.0, 1.0]);
+    assert_eq!(report.stats.ocr_cache_hits, 1);
+}
+
+#[test]
+fn panel_zone_knock_and_death_use_distinct_health_evidence() {
+    use Health::*;
+    for (text, state, expected) in [
+        ("您於遊戲區域外倒地", Downed, Some(2.0)),
+        ("您於遊戲區域外死亡", Downed, None),
+        ("您於遊戲區域外死亡", Missing, Some(2.0)),
+    ] {
+        let mut backend = RecordingBackend {
+            panels: vec![2.0],
+            states: vec![(1.5, Normal), (2.0, state), (2.5, state)],
+            texts: vec![(2.0, text)],
+            ..Default::default()
+        };
+        let report = detect_events(
+            &mut backend,
+            &language_profile("zh-Hant").unwrap(),
+            2.5,
+            &[],
+            &panel_config(),
+        )
+        .unwrap();
+        assert_eq!(report.detections[0].event_sec, expected);
+    }
+}
+
+#[test]
+fn repeated_mutual_knock_against_same_opponent_keeps_each_direction_once() {
+    let mutual = "您以M416擊倒EnemyAlpha\nEnemyAlpha以M416擊倒您";
+    let mut backend = RecordingBackend {
+        panels: vec![2.0, 3.0],
+        states: vec![(1.5, Health::Normal), (2.0, Health::Downed)],
+        texts: vec![
+            (1.0, "您以M416擊倒EnemyAlpha"),
+            (2.0, mutual),
+            (3.0, mutual),
+        ],
+        ..Default::default()
+    };
+    let config = OcrConfig {
+        coarse_step: 1.0,
+        ..panel_config()
+    };
+    let report = detect_events(
+        &mut backend,
+        &language_profile("zh-Hant").unwrap(),
+        3.0,
+        &[],
+        &config,
+    )
+    .unwrap();
+    let mut events = report
+        .detections
+        .iter()
+        .map(|d| (d.target.as_str(), d.event_sec))
+        .collect::<Vec<_>>();
+    events.sort_by_key(|e| e.0);
+    assert_eq!(events, [("own-kill", Some(2.0)), ("self-death", Some(2.0))]);
+}
+
+#[test]
+fn panel_confirms_simultaneous_targets_independently() {
+    use Health::*;
+    for (after, clean, targets) in [
+        (Normal, OWN, vec!["own-kill"]),
+        (Downed, "", vec!["self-death"]),
+        (Downed, OWN, vec!["own-kill", "self-death"]),
+    ] {
+        let mut backend = RecordingBackend {
+            panels: vec![2.0],
+            states: vec![(1.5, Normal), (2.0, after)],
+            texts: vec![
+                (2.0, "您以M416擊殺EnemyAlpha\nEnemy以M416擊倒您"),
+                (1.0, clean),
+            ],
+            ..Default::default()
+        };
+        let report = detect_events(
+            &mut backend,
+            &language_profile("zh-Hant").unwrap(),
+            4.0,
+            &[],
+            &panel_config(),
+        )
+        .unwrap();
+        let mut actual = report
+            .detections
+            .iter()
+            .map(|d| {
+                assert_eq!(d.event_sec, Some(2.0));
+                d.target.as_str()
+            })
+            .collect::<Vec<_>>();
+        actual.sort();
+        assert_eq!(actual, targets);
+    }
+}
+
+#[test]
+fn clean_multiline_notification_stops_probes_and_respects_ocr_budget() {
+    for (limit, expected) in [(1, None), (2, Some(2.0))] {
+        let mut backend = RecordingBackend {
+            panels: vec![2.0],
+            texts: vec![
+                (2.0, OWN),
+                (1.0, "您以M416擊殺EnemyAlpha\nBravo以M416擊倒您"),
+            ],
+            ..Default::default()
+        };
+        let config = OcrConfig {
+            ocr_max_calls: Some(limit),
+            ..panel_config()
+        };
+        let report = detect_events(
+            &mut backend,
+            &language_profile("zh-Hant").unwrap(),
+            4.0,
+            &[],
+            &config,
+        )
+        .unwrap();
+        assert_eq!(report.detections[0].event_sec, expected);
+        assert_eq!(backend.seen.len(), limit);
+        assert_eq!(report.stats.ocr_requests, limit);
     }
 }

@@ -1,4 +1,7 @@
 //! Owned BGR8 frames and the image preprocessing boundary used by OCR.
+mod visual;
+pub use visual::{health, panel_risk};
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BgrFrame {
     width: u32,

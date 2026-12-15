@@ -124,7 +124,7 @@ mod production {
                 .unwrap_or(Ok(1))?
                 .max(1);
             let identity = format!(
-                "application-scanner-v4:reading-order-v3:{}:{}:{}:{}:{p}:{device_id}:fallback={fallback}:{threads}",
+                "application-scanner-v5:reading-order-v3:{}:{}:{}:{}:{p}:{device_id}:fallback={fallback}:{threads}",
                 manifest.model_version,
                 manifest.detector_sha256,
                 manifest.recognizer_sha256,
@@ -169,6 +169,12 @@ mod production {
     }
     impl ScanBackend for Backend<'_> {
         type Frame = BgrFrame;
+        fn panel_risk(&self, frame: &Self::Frame) -> bool {
+            crate::frame::panel_risk(frame)
+        }
+        fn health(&self, frame: &Self::Frame) -> scanner::Health {
+            crate::frame::health(frame)
+        }
         fn failure_kind(&self) -> scanner::ScanFailureKind {
             self.failure_kind
         }
