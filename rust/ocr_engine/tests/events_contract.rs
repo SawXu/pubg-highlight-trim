@@ -188,6 +188,60 @@ fn falling_and_molotov_aliases_preserve_language_semantics() {
 }
 
 #[test]
+fn english_finally_killed_is_not_a_primary_event() {
+    let en = language_profile("en").unwrap();
+    for (text, key) in [
+        (
+            "YOU\nfinally killed AB YOU KILLED Bravo",
+            "own-kill:eliminate:bravo",
+        ),
+        (
+            "YOU finally\nkilled AB YOU knocked out Bravo",
+            "own-kill:knock:bravo",
+        ),
+        (
+            "YOU finally killed Alpha Bravo KILLED YOU",
+            "self-death:eliminate:bravo",
+        ),
+    ] {
+        let events = extract_text_events(text, Target::Both, Some(&en));
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].key, key);
+    }
+    let profile = language_profile("en").unwrap();
+    for text in [
+        "YOU finally killed Alpha",
+        "yOu\tFiNaLlY  KiLlEd\u{a0}Alpha",
+        "YOU\nFINALLY KILLED Alpha",
+    ] {
+        assert!(is_delayed_own_elim_text(text, Some(&profile)));
+        assert!(
+            extract_text_events(text, Target::Both, Some(&profile)).is_empty(),
+            "{text}"
+        );
+    }
+    for (text, expected) in [
+        (
+            "YOU finally killed AB YOU KILLED Bravo",
+            "own-kill:eliminate:bravo",
+        ),
+        (
+            "YOU finally killed AB\nYOU knocked out Bravo",
+            "own-kill:knock:bravo",
+        ),
+        (
+            "YOU finally killed Alpha\nBravo KILLED YOU",
+            "self-death:eliminate:bravo",
+        ),
+        ("YOU KILLED Bravo", "own-kill:eliminate:bravo"),
+    ] {
+        let events = extract_text_events(text, Target::Both, Some(&profile));
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].key, expected);
+    }
+}
+
+#[test]
 fn delayed_marker_only_suppresses_its_own_action() {
     for (lang, text) in [
         ("zh-Hant", "您終於擊殺AB擊殺您"),

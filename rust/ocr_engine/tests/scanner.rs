@@ -161,6 +161,7 @@ fn delayed_eliminations_neither_create_nor_extend_clips() {
     for (lang, delayed, ordinary) in [
         ("zh-Hans", "你用M416 终于淘汰了 Bravo", "你淘汰了Alpha"),
         ("zh-Hant", "您以M416終於擊殺Bravo", "您擊殺Alpha"),
+        ("en", "You\tFINALLY  killed Bravo", "YOU killed Alpha"),
     ] {
         let mut backend = RecordingBackend {
             texts: vec![(2.0, delayed), (12.0, ordinary), (15.0, delayed)],
