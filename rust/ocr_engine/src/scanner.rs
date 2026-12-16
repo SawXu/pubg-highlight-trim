@@ -23,6 +23,7 @@ pub struct OcrConfig {
     pub refine_step: f64,
     pub refine_search_step: f64,
     pub event_dedupe_seconds: f64,
+    pub own_kill_followup_seconds: f64,
     pub no_full_scan: bool,
     pub roi: [f64; 4],
     pub assist_roi: [f64; 4],
@@ -61,6 +62,7 @@ impl Default for OcrConfig {
             refine_step: 0.5,
             refine_search_step: 2.0,
             event_dedupe_seconds: 5.0,
+            own_kill_followup_seconds: 15.0,
             no_full_scan: false,
             roi: [0.30, 0.66, 0.70, 0.75],
             assist_roi: [0.25, 0.64, 0.75, 0.86],
@@ -854,7 +856,7 @@ impl<B: ScanBackend, R: EventRules> Scanner<'_, B, R> {
             prior.action == "knock"
                 && *sec <= event_sec + 1e-6
                 && (event.target != "own-kill"
-                    || event_sec - sec <= self.config.event_dedupe_seconds)
+                    || event_sec - sec <= self.config.own_kill_followup_seconds)
                 && self.rules.same_followup_subject(event, prior)
         }) {
             return Some("paddle-followup-elimination-skipped");

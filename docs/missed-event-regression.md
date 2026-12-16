@@ -11,7 +11,7 @@ private recording verification was performed by the retirement commit.
 
 - Rust OCR groups boxes into text rows before left-to-right ordering. Row tolerance uses the smaller box height and a fixed anchor; a tall box cannot absorb an adjacent short row (covered by a failing-then-passing regression). Previously `(min_y, min_x)` put a right-hand box before the sentence prefix whenever its top edge was a few pixels higher. Text, confidence scores and boxes retain the same order.
 - Explicit files outside the selected detection target can still infer their game language. In particular, `self-death` on a traditional-Chinese match-end file no longer falls back to simplified Chinese. Directory selection and ambiguous death-file voting retain their existing behavior.
-- Direct own-kill eliminations are suppressed after a matching knock only within the existing event deduplication window, not for the entire recording. Self-death suppression and explicit delayed-elimination/assist filters are unchanged.
+- Keep the player’s knock and suppress a direct elimination of the same opponent up to and including 15 seconds later by default, independently of the 5-second event deduplication window. This timing heuristic can hide a separate kill after a revive. Self-death suppression and explicit delayed-elimination/assist filters are unchanged.
 - Detection cache version is bumped; Rust reading-order identity is also versioned so pre-fix cached misses cannot survive the upgrade.
 
 ## Automated checks
