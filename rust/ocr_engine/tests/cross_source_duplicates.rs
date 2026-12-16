@@ -63,6 +63,9 @@ impl VerificationFrames for Evidence {
         if self.mode == "decode-error" {
             return Err("decoder unavailable".into());
         }
+        if self.mode == "short-tail" && sec >= self.event + 0.2 {
+            return Ok(None);
+        }
         if self.mode == "missing" {
             return Ok(None);
         }
@@ -205,7 +208,9 @@ fn fallback_three_frame_window_can_prove_overlap_when_post_event_window_is_short
     b.duration_sec = 2.2;
     let sources = vec![(PathBuf::from("a"), vec![a]), (PathBuf::from("b"), vec![b])];
     assert_eq!(
-        cross_source_duplicates(&sources, &mut |p| Ok(Box::new(Frames {
+        cross_source_duplicates(&sources, &mut |p| Ok(Box::new(Evidence {
+            mode: "short-tail",
+            second: false,
             event: if p == Path::new("a") { 30.5 } else { 2. }
         }))),
         [(1, 0)].into_iter().collect()

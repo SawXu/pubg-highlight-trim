@@ -125,7 +125,10 @@ fn same_recorded_event(
     if right >= 0.5 {
         windows.push((0..6).map(|i| i as f64 / 10.).collect::<Vec<_>>());
     }
-    windows.push(vec![left, (left + right) / 2., right]);
+    // Duration is exclusive: leave a seek margin at the shorter recording's EOF.
+    let end =
+        right.min((detection.duration_sec - event).min(other.duration_sec - other_event) - 0.1);
+    windows.push(vec![left, (left + end) / 2., end]);
     windows.iter().any(|offsets| {
         work.verification_windows += 1;
         matching_event_window(
