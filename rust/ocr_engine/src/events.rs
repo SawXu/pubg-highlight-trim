@@ -237,7 +237,7 @@ pub fn has_assist_text(text: &str, profile: Option<&LanguageProfile>) -> bool {
     assist_match(&normalize_text(text), resolve_profile(profile).language).is_some()
 }
 pub fn is_delayed_own_elim_text(text: &str, profile: Option<&LanguageProfile>) -> bool {
-    delayed_match(&normalize_text(text), resolve_profile(profile).language)
+    delayed_re(resolve_profile(profile).language).is_match(&normalize_text(text))
 }
 
 fn assist_match(s: &str, p: GameLanguage) -> Option<usize> {
@@ -248,11 +248,11 @@ fn assist_match(s: &str, p: GameLanguage) -> Option<usize> {
     };
     r.find(s).map(|m| m.start())
 }
-fn delayed_match(s: &str, p: GameLanguage) -> bool {
+fn delayed_re(p: GameLanguage) -> &'static Regex {
     match p {
-        GameLanguage::ZhHans => s.contains("你终于淘汰了"),
-        GameLanguage::ZhHant => cached_regex!(r"您終於.{0,4}(?:擊殺|撃殺|擎殺|淘汰)").is_match(s),
-        GameLanguage::En => cached_regex!(r"(?i)YOUFINALLY(?:KILLED|ELIMINATED)").is_match(s),
+        GameLanguage::ZhHans => cached_regex!(r"你?终于淘汰了?"),
+        GameLanguage::ZhHant => cached_regex!(r"(?:您終於.{0,4}?|終於)(?:擊殺|撃殺|擎殺|淘汰)"),
+        GameLanguage::En => cached_regex!(r"(?i)YOUFINALLY(?:KILLED|ELIMINATED)"),
     }
 }
 
@@ -296,7 +296,9 @@ pub fn classify_self_text(text: &str, profile: Option<&LanguageProfile>) -> Opti
 // and test lookahead at Unicode boundaries explicitly (regex has no lookaround).
 fn own_starts(_s: &str, p: GameLanguage) -> &'static Regex {
     match p {
-        GameLanguage::ZhHans => cached_regex!(r"你(?P<prefix>.{0,24}?)(?P<action>击倒|淘汰)了"),
+        GameLanguage::ZhHans => {
+            cached_regex!(r"你(?P<prefix>.{0,24}?)(?P<action>击倒了|淘汰了|终于淘汰了?)")
+        }
         GameLanguage::ZhHant => {
             cached_regex!(r"您(?P<prefix>.{0,24}?)(?P<action>擊倒|击倒|擊殺|撃殺|擎殺|淘汰)")
         }
@@ -435,6 +437,11 @@ pub fn extract_own_kill_events(
             break;
         };
         let whole = m.get(0).unwrap();
+        // OCR can omit the delayed victim. Do not consume the next notification as its name.
+        if delayed_re(p).is_match(whole.as_str()) {
+            cursor = whole.end();
+            continue;
+        }
         let victim_start = whole.end();
         let mut matched = None;
         for victim_end in ends(&s, victim_start).filter(|&at| at > victim_start) {
@@ -460,9 +467,6 @@ pub fn extract_own_kill_events(
         };
         cursor = end;
         let raw = &s[whole.start()..end];
-        if delayed_match(raw, p) {
-            continue;
-        }
         let probe_end = ends(&s, end).nth(24).unwrap_or(s.len());
         if !allow_assist
             && (is_assist_own_kill_text(raw, Some(&profile))
@@ -509,6 +513,12 @@ fn extract_self_events_line(text: &str, profile: Option<&LanguageProfile>) -> Ve
     let profile = resolve_profile(profile);
     let p = profile.language;
     let s = normalize_text(text);
+    // With a missing victim, “終於擊殺” + “您擊倒…” otherwise looks like “擊殺您”.
+    let s = if p != GameLanguage::En && delayed_re(p).is_match(&s) {
+        delayed_re(p).replace_all(&s, "").into_owned()
+    } else {
+        s
+    };
     let Some(method) = classify_self_text(&s, Some(&profile)) else {
         return vec![];
     };
