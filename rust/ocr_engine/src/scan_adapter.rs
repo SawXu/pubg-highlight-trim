@@ -124,7 +124,7 @@ mod production {
                 .unwrap_or(Ok(1))?
                 .max(1);
             let identity = format!(
-                "application-scanner-v6:reading-order-v3:{}:{}:{}:{}:{p}:{device_id}:fallback={fallback}:{threads}",
+                "application-scanner-v7:reading-order-v3:{}:{}:{}:{}:{p}:{device_id}:fallback={fallback}:{threads}",
                 manifest.model_version,
                 manifest.detector_sha256,
                 manifest.recognizer_sha256,
