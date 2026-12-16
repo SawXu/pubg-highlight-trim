@@ -156,6 +156,52 @@ impl ScanBackend for FixedBackend<'_> {
     }
 }
 #[test]
+fn delayed_eliminations_neither_create_nor_extend_clips() {
+    use pubg_ocr_engine::planning::{plan_clips, PlanningConfig, PlanningRequest};
+    for (lang, delayed, ordinary) in [
+        ("zh-Hans", "你用M416 终于淘汰了 Bravo", "你淘汰了Alpha"),
+        ("zh-Hant", "您以M416終於擊殺Bravo", "您擊殺Alpha"),
+    ] {
+        let mut backend = RecordingBackend {
+            texts: vec![(2.0, delayed), (12.0, ordinary), (15.0, delayed)],
+            ..Default::default()
+        };
+        let config = OcrConfig {
+            coarse_step: 1.0,
+            language: lang.into(),
+            ..panel_config()
+        };
+        let report = detect_events(
+            &mut backend,
+            &language_profile(lang).unwrap(),
+            22.0,
+            &[],
+            &config,
+        )
+        .unwrap();
+        assert_eq!(report.detections.len(), 1, "{lang}");
+        assert_eq!(report.detections[0].event_sec, Some(12.0));
+        let result = plan_clips(PlanningRequest {
+            detections: serde_json::from_value(serde_json::to_value(report.detections).unwrap())
+                .unwrap(),
+            config: PlanningConfig {
+                seconds_before: 3.0,
+                seconds_after: 2.0,
+                min_event_sec: None,
+                molotov_elim_before: None,
+                game_lang: lang.into(),
+                split_targets: false,
+            },
+        });
+        assert_eq!(result.clips.len(), 1);
+        assert_eq!(
+            (result.clips[0].start_sec, result.clips[0].end_sec),
+            (9.0, 14.0)
+        );
+    }
+}
+
+#[test]
 fn multiline_hud_survives_scanner_refinement_and_cache() {
     let mut case = fixtures()
         .cases

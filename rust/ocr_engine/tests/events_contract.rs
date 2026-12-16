@@ -188,6 +188,66 @@ fn falling_and_molotov_aliases_preserve_language_semantics() {
 }
 
 #[test]
+fn delayed_marker_only_suppresses_its_own_action() {
+    for (lang, text) in [
+        ("zh-Hant", "您終於擊殺AB擊殺您"),
+        ("zh-Hans", "你终于淘汰了AB淘汰了你"),
+    ] {
+        let profile = language_profile(lang).unwrap();
+        let events = extract_text_events(text, Target::Both, Some(&profile));
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].key, "self-death:eliminate:ab");
+    }
+    for (lang, text) in [
+        ("zh-Hans", "你终于淘汰你击倒了Bravo"),
+        ("zh-Hant", "您終於擊殺您擊倒Bravo"),
+    ] {
+        let profile = language_profile(lang).unwrap();
+        let events = extract_text_events(text, Target::Both, Some(&profile));
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].key, "own-kill:knock:bravo");
+    }
+    let profile = language_profile("zh-Hans").unwrap();
+    for text in [
+        "你终于淘汰Alpha你淘汰了Bravo",
+        "你终于淘汰Alpha你击倒了Bravo",
+    ] {
+        let events = extract_text_events(text, Target::Both, Some(&profile));
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].subject, "Bravo");
+        assert_eq!(events[0].text, &text["你终于淘汰Alpha".len()..]);
+    }
+    for (lang, marker, mixed) in [
+        (
+            "zh-Hant",
+            "終於擊殺",
+            "您 終於 擊殺 [ABC] Alpha (111 m)\n您 以 Mk47 Mutant 擊殺 [DEF] Bravo\n2 擊殺數",
+        ),
+        (
+            "zh-Hans",
+            "终于淘汰",
+            "你终于淘汰了Alpha你用M416淘汰了Bravo淘汰数2",
+        ),
+    ] {
+        let profile = language_profile(lang).unwrap();
+        assert!(is_delayed_own_elim_text(marker, Some(&profile)));
+        let events = extract_text_events(mixed, Target::Both, Some(&profile));
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].action, "eliminate");
+        assert!(events[0].subject.contains("Bravo"));
+    }
+    let profile = language_profile("zh-Hant").unwrap();
+    let events = extract_text_events(
+        "您擊倒Alpha您終於擊殺Bravo\nCharlie以M416擊倒您",
+        Target::Both,
+        Some(&profile),
+    );
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert!(events.iter().any(|e| e.key == "own-kill:knock:alpha"));
+    assert!(events.iter().any(|e| e.target == "self-death"));
+}
+
+#[test]
 fn assist_and_delayed_annotations_do_not_turn_into_primary_events() {
     for (language, text) in [
         ("zh-Hans", "你用M416淘汰了OpponentAlpha助攻"),
