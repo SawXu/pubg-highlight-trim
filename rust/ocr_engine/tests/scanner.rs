@@ -311,6 +311,41 @@ fn completed_adaptive_scan_profile_uses_final_work_not_last_detection_snapshot()
     assert_eq!(p["assist_calls"], report.stats.assist_calls);
 }
 
+#[test]
+fn own_followup_uses_inclusive_fifteen_second_window() {
+    let config = OcrConfig {
+        target: "both".into(),
+        candidate_step: 1.0,
+        coarse_step: 1.0,
+        priority_window: vec![[30.0, 46.0]],
+        no_full_scan: true,
+        refine_before: 0.0,
+        assist_max_frames: Some(0),
+        ..Default::default()
+    };
+    for (sec, kill, count) in [
+        (40.0, "你用M416淘汰了EnemyA", 1),
+        (45.0, "你用M416淘汰了EnemyA", 1),
+        (46.0, "你用M416淘汰了EnemyA", 2),
+        (40.0, "你用M416淘汰了OtherPlayer", 2),
+    ] {
+        let mut backend = RecordingBackend {
+            texts: vec![(30.0, "你用M416击倒了EnemyA"), (sec, kill)],
+            ..Default::default()
+        };
+        let report = detect_events(
+            &mut backend,
+            &default_language_profile(),
+            60.0,
+            &[],
+            &config,
+        )
+        .unwrap();
+        assert_eq!(report.detections.len(), count, "{sec}: {kill}");
+        assert_eq!(report.detections[0].event_sec, Some(30.0));
+    }
+}
+
 fn run_case(case: &Case) {
     let mut backend = FixedBackend {
         case,
