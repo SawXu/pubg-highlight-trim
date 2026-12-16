@@ -504,6 +504,17 @@ pub fn extract_own_kill_events(
 }
 
 pub fn extract_self_events(text: &str, profile: Option<&LanguageProfile>) -> Vec<TextEvent> {
+    // A line break can fall inside the delayed phrase. Preserve the boundaries
+    // of other HUD rows and consume a separately tokenized victim on this row.
+    let cleaned;
+    let text = if resolve_profile(profile).language == GameLanguage::En {
+        cleaned =
+            cached_regex!(r"(?i)YOU\s*FINALLY\s*(?:KILLED|ELIMINATED)(?:[^\S\r\n]+[a-z0-9_-]+)?")
+                .replace_all(text, "");
+        cleaned.as_ref()
+    } else {
+        text
+    };
     lines(text)
         .flat_map(|line| extract_self_events_line(line, profile))
         .collect()
