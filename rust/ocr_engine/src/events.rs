@@ -437,6 +437,14 @@ pub fn extract_own_kill_events(
             break;
         };
         let whole = m.get(0).unwrap();
+        // A damaged notification can borrow the action from the HUD kill counter.
+        if p == GameLanguage::ZhHant
+            && matches!(m.name("action").unwrap().as_str(), "擊殺" | "撃殺" | "擎殺")
+            && s[whole.end()..].starts_with(['數', '数'])
+        {
+            cursor = whole.end();
+            continue;
+        }
         // OCR can omit the delayed victim. Do not consume the next notification as its name.
         if delayed_re(p).is_match(whole.as_str()) {
             cursor = whole.end();
@@ -835,6 +843,54 @@ mod tests {
         text: String,
         weapon: String,
     }
+    #[test]
+    fn hant_count_is_not_an_action() {
+        let p = language_profile("zh-Hant").unwrap();
+        let false_events: Vec<_> = [
+            "您以S12K殺[GNBB]xj_lamei
+3擊殺數
+seuendo",
+            "您以M249摩殺ROKi_X
+SPURDOGS擊殺數",
+            "您以S12K孕殺pilaoban120
+2擊殺數",
+            "您以S12K攀pilaoban120
+2擎殺數",
+        ]
+        .into_iter()
+        .flat_map(|s| extract_own_kill_events(s, false, Some(&p)))
+        .collect();
+        assert!(false_events.is_empty(), "{false_events:?}");
+    }
+
+    #[test]
+    fn hant_real_notifications_keep_their_keys() {
+        let p = language_profile("zh-Hant").unwrap();
+        for (s, key) in [
+            ("您以SKS擊倒[JUDA]x_xiiho", "own-kill:knock:juda]x_xiiho"),
+            (
+                "您以RPD爆頭擊倒[JUDA]x_xiiho
+SPURDOG",
+                "own-kill:knock:juda]x_xiihospurdog",
+            ),
+            (
+                "您以S12K擊殺pilaoban120
+2擊殺數",
+                "own-kill:eliminate:pilaoban",
+            ),
+            (
+                "您以M249擊殺ROKi_X
+3擊殺數",
+                "own-kill:eliminate:roki_x",
+            ),
+            ("您以S12K擊倒[GNBB]xJ_lamei", "own-kill:knock:gnbb]xj_lamei"),
+        ] {
+            let events = extract_own_kill_events(s, false, Some(&p));
+            assert_eq!(events.len(), 1, "{s}");
+            assert_eq!(events[0].key, key);
+        }
+    }
+
     #[test]
     fn normalize_unicode_space() {
         assert_eq!(normalize_text(" YOU\u{2003} KILLED\nX "), "YOUKILLEDX");
