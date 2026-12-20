@@ -20,6 +20,7 @@ pub struct Inputs {
     pub base_folder: PathBuf,
     pub single_file: bool,
     pub directory_input: bool,
+    pub duplicate_inputs_removed: usize,
 }
 struct Profile {
     language: GameLanguage,
@@ -187,7 +188,25 @@ fn infer(paths: &[PathBuf], target: Target, ps: &[Profile]) -> HashMap<PathBuf, 
     }
     selected
 }
-fn sort_sources(paths: &mut [PathBuf]) -> Result<(), String> {
+fn dedupe_paths(paths: &mut Vec<PathBuf>) -> usize {
+    let mut seen = HashSet::new();
+    let mut removed = 0;
+    paths.retain(|p| {
+        let key_path = canonical(p).unwrap_or_else(|_| p.clone());
+        #[cfg(windows)]
+        let key = key_path.to_string_lossy().to_lowercase();
+        #[cfg(not(windows))]
+        let key = key_path.to_string_lossy().into_owned();
+        if seen.insert(key) {
+            true
+        } else {
+            removed += 1;
+            false
+        }
+    });
+    removed
+}
+fn sort_sources(paths: &mut [PathBuf]) {
     let timestamp =
         Regex::new(r"(\d{4})\.(\d{2})\.(\d{2})\s*-\s*(\d{2})\.(\d{2})\.(\d{2})").unwrap();
     let mut keys = HashMap::new();
@@ -221,16 +240,20 @@ fn sort_sources(paths: &mut [PathBuf]) -> Result<(), String> {
                 || v[4] > 59
                 || v[5] > 59
             {
-                return Err(format!("Invalid recording timestamp: {}", path.display()));
-            };
-            (false, v, n)
+                eprintln!(
+                    "WARNING: Invalid recording timestamp: {} (sorting after valid timestamps)",
+                    path.display()
+                );
+                (true, vec![], n)
+            } else {
+                (false, v, n)
+            }
         } else {
             (true, vec![], n)
         };
         keys.insert(path.clone(), key);
     }
     paths.sort_by(|a, b| keys[a].cmp(&keys[b]));
-    Ok(())
 }
 fn collect(folder: &Path, recursive: bool, out: &mut Vec<PathBuf>) -> Result<(), String> {
     for entry in fs::read_dir(folder).map_err(|e| e.to_string())? {
@@ -261,6 +284,7 @@ pub fn select(config: &Config) -> Result<Inputs, String> {
         }
         paths.push(canonical(&p).map_err(|e| e.to_string())?);
     }
+    let mut duplicate_inputs_removed = dedupe_paths(&mut paths);
     let input_path = paths[0].clone();
     let directory_input = paths.len() == 1 && input_path.is_dir();
     let single_file = paths.len() == 1 && !directory_input;
@@ -272,6 +296,7 @@ pub fn select(config: &Config) -> Result<Inputs, String> {
     if directory_input {
         paths.clear();
         collect(&input_path, config.recursive, &mut paths)?;
+        duplicate_inputs_removed += dedupe_paths(&mut paths);
     } else {
         for p in &paths {
             if !p.is_file() {
@@ -302,7 +327,7 @@ pub fn select(config: &Config) -> Result<Inputs, String> {
             })
         });
     }
-    sort_sources(&mut paths)?;
+    sort_sources(&mut paths);
     let inferred = infer(&paths, config.target, &ps);
     let sources = paths
         .iter()
@@ -337,6 +362,7 @@ pub fn select(config: &Config) -> Result<Inputs, String> {
         base_folder,
         single_file,
         directory_input,
+        duplicate_inputs_removed,
     })
 }
 pub fn language_counts(inputs: &Inputs) -> BTreeMap<&'static str, usize> {
