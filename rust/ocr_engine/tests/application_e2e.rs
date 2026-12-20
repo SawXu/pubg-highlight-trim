@@ -1147,3 +1147,72 @@ fn cli_dimensions_and_decode_unreadable_remain_skips_with_arbitrary_native_diagn
         assert!(out.stderr.is_empty());
     }
 }
+
+#[test]
+#[ignore = "requires pinned PUBG_OCR_MODEL_DIR and FFmpeg; run in local/release acceptance"]
+fn cache_write_failure_is_non_fatal_and_recorded() {
+    let t = Temp::new();
+    let src = t.0.join("blank.mp4");
+    blank(&src);
+    // Point --cache-dir at a regular file so persistent_cache::write fails reliably.
+    let blocked_cache = t.0.join("blocked_cache");
+    fs::write(&blocked_cache, b"not a directory").unwrap();
+
+    let out_dir = t.0.join("out_default");
+    let out = invoke(&[
+        src.to_str().unwrap(),
+        "--scan-only",
+        "--scan-end",
+        "0.5",
+        "--jobs",
+        "1",
+        "--no-auto-candidate-csv",
+        "--cache-dir",
+        blocked_cache.to_str().unwrap(),
+        "-o",
+        out_dir.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.stderr.is_empty(),
+        "default run must keep stderr clean: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let s = summary(&out);
+    assert_eq!(s["cache_enabled"], true);
+    assert_eq!(s["cache_hits"], 0);
+    assert_eq!(s["cache_misses"], 1);
+    assert_eq!(s["cache_write_failures"], 1);
+    let profile: Value =
+        serde_json::from_str(&fs::read_to_string(out_dir.join("profile.json")).unwrap()).unwrap();
+    assert_eq!(profile["cache"]["write_failures"], 1);
+
+    let out_verbose_dir = t.0.join("out_verbose");
+    let out_verbose = invoke(&[
+        src.to_str().unwrap(),
+        "--scan-only",
+        "--scan-end",
+        "0.5",
+        "--jobs",
+        "1",
+        "--no-auto-candidate-csv",
+        "--verbose",
+        "--cache-dir",
+        blocked_cache.to_str().unwrap(),
+        "-o",
+        out_verbose_dir.to_str().unwrap(),
+    ]);
+    assert_eq!(out_verbose.status.code(), Some(2));
+    assert_eq!(summary(&out_verbose)["cache_write_failures"], 1);
+    let stderr_text = String::from_utf8_lossy(&out_verbose.stderr);
+    assert!(
+        stderr_text.contains("WARN cache write failed"),
+        "expected cache write warning in verbose stderr, got: {stderr_text}"
+    );
+}

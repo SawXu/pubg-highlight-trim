@@ -293,6 +293,7 @@ mod production {
         cache_hit: bool,
         cache_read_seconds: f64,
         cache_write_seconds: f64,
+        cache_write_failed: bool,
     }
     fn progress(current: usize, total: usize, workers: usize) {
         println!(
@@ -588,7 +589,7 @@ mod production {
         let mut results: Vec<Option<ScanResult>> = vec![None; total];
         let mut queue = Vec::new();
         let mut cache_status = BTreeMap::new();
-        let (mut cache_hits, mut cache_misses) = (0usize, 0usize);
+        let (mut cache_hits, mut cache_misses, mut cache_write_failures) = (0usize, 0usize, 0usize);
         let (mut cache_read_seconds, mut cache_write_seconds) = (0.0, 0.0);
         let mut completed = 0;
         let mut ocr_scanned_count = 0usize;
@@ -700,6 +701,7 @@ mod production {
                             cache_hit: true,
                             cache_read_seconds: read_seconds,
                             cache_write_seconds: 0.0,
+                            cache_write_failed: false,
                         });
                     }
                     Some(key)
@@ -736,29 +738,40 @@ mod production {
                     Ok((result, codec_name))
                 })();
                 let mut write_seconds = 0.0;
-                let result = result.and_then(|(mut r, codec_name)| {
+                let mut cache_write_failed = false;
+                let result = result.map(|(mut r, codec_name)| {
                     r.source_seconds = source_started.elapsed().as_secs_f64();
                     if let (Some(dir), Some(key), Some(d)) = (&cache_dir, &cache_key, &r.detections)
                     {
                         let t = Instant::now();
-                        persistent_cache::write(
+                        if let Err(error) = persistent_cache::write(
                             dir,
                             key,
                             &CachedScan {
                                 detections: d.clone(),
                                 provider: r.provider.clone(),
                             },
-                        )
-                        .map_err(|e| e.to_string())?;
+                        ) {
+                            cache_write_failed = true;
+                            if verbose_enabled {
+                                eprintln!(
+                                    "WARN cache write failed for {} ({}): {}",
+                                    job.source.path.display(),
+                                    dir.display(),
+                                    error
+                                );
+                            }
+                        }
                         write_seconds = t.elapsed().as_secs_f64();
                     }
-                    Ok(WorkerScanOutput {
+                    WorkerScanOutput {
                         result: r,
                         codec_name,
                         cache_hit: false,
                         cache_read_seconds: read_seconds,
                         cache_write_seconds: write_seconds,
-                    })
+                        cache_write_failed,
+                    }
                 });
                 if verbose_enabled {
                     if let Err(error) = &result {
@@ -796,6 +809,9 @@ mod production {
                             .or_default() += 1;
                         cache_read_seconds += output.cache_read_seconds;
                         cache_write_seconds += output.cache_write_seconds;
+                        if output.cache_write_failed {
+                            cache_write_failures += 1;
+                        }
                         if output.cache_hit {
                             cache_status.insert(name, "hit".to_string());
                             cache_hits += 1;
@@ -1359,14 +1375,14 @@ mod production {
             "dedupe_work":dedupe_work,
             "counts":{"sources":total,"candidates":records.iter().filter(|r|!r["EventSec"].is_empty()).count(),"outputs":clips.len()},
             "runtime":{"ocr_worker_capacity":jobs.min(total),"ocr_workers_active":active_ocr_workers,"trim_workers":trim_workers,"trim_jobs_requested":c.trim_jobs,"trim_encoder":trim_encoder.diagnostics(),"trim_validation":"ffprobe_duration_strict","ocr_provider_mode":c.ocr_provider.code(),"ocr_threads_per_worker":settings.threads,"source_codec_counts":codec_counts,"ffmpeg_version":ffmpeg_version,"scan_mode":format!("{:?}",c.scan_mode).to_lowercase(),"full_scan":full_scan,"candidate_input_present":candidates_path.is_some(),"brightness_gate_mode":c.effective_brightness_gate_mode().code(),"validation":"strict","dry_run":c.dry_run,"source_scan_configs":source_scan_configs},
-            "cache":{"enabled":cache_dir.is_some(),"directory":cache_dir.as_ref().map(|p|p.display().to_string()).unwrap_or_default(),"hits":cache_hits,"misses":cache_misses,"hit_rate":if cache_hits+cache_misses==0{0.0}else{reports::round3(cache_hits as f64/(cache_hits+cache_misses)as f64)}},
+            "cache":{"enabled":cache_dir.is_some(),"directory":cache_dir.as_ref().map(|p|p.display().to_string()).unwrap_or_default(),"hits":cache_hits,"misses":cache_misses,"write_failures":cache_write_failures,"hit_rate":if cache_hits+cache_misses==0{0.0}else{reports::round3(cache_hits as f64/(cache_hits+cache_misses)as f64)}},
             "candidate_csv":candidate_output,"termination_reasons":termination,"ocr_providers":providers,
             "ocr_providers_current":providers.iter().filter(|p|p["cache_hit"] != true).collect::<Vec<_>>(),
             "ocr_providers_cached_historical":providers.iter().filter(|p|p["cache_hit"] == true).collect::<Vec<_>>(),
             "scan_panic_count":panicked_sources.len(),
             "scan_panics":panicked_sources
         });
-        let summary = json!({"source_count":total,"included_count":included,"skipped_count":skipped,"unreadable_count":unreadable,"scan_panic_count":panicked_sources.len(),"scan_panics":panicked_sources,"dry_run":c.dry_run,"detector":"ocr","game_lang":c.game_lang.code(),"detected_game_langs":source_files::language_counts(&inputs),"min_event_sec":c.min_event_sec.max(0.0),"molotov_elim_before":c.molotov_elim_before.max(0.0),"ocr_unavailable_reason":"","output_dir":paths.directory,"merge":c.merge_enabled(inputs.single_file),"split_merge_by_target":c.split_targets(),"merge_outputs":merge_outputs,"merge_output":merge_outputs.first().and_then(|m|m.get("path")).cloned().unwrap_or(json!("")),"scan_mode":format!("{:?}",c.scan_mode).to_lowercase(),"full_scan":full_scan,"candidate_csv":candidates_path.as_ref().map(|p|p.display().to_string()).unwrap_or_default(),"candidate_csv_requested":c.candidate_csv.as_ref().map(|p|p.display().to_string()).unwrap_or_default(),"candidate_csv_used":candidates_path.as_ref().map(|p|p.display().to_string()).unwrap_or_default(),"candidate_events_csv":candidate_output,"profile":profile_path,"run_id":run_id,"cache_enabled":cache_dir.is_some(),"cache_hits":cache_hits,"cache_misses":cache_misses,"concat_list":merge_outputs.first().and_then(|m|m.get("concat_list")).cloned().unwrap_or(json!("")),"originals_dir":originals_dir,"originals_moved":originals_moved,"originals_failed":originals_failed,"csv":csv_path,"merge_duration_sec":reports::round3(merge_duration),"merge_size_mb":(merge_size*10.0).round_ties_even()/10.0,"methods":reports::counts(&records,"Method"),"detectors":reports::counts(&records,"Detector"),"encoders":encoders,"profile_total_sec":0.0});
+        let summary = json!({"source_count":total,"included_count":included,"skipped_count":skipped,"unreadable_count":unreadable,"scan_panic_count":panicked_sources.len(),"scan_panics":panicked_sources,"dry_run":c.dry_run,"detector":"ocr","game_lang":c.game_lang.code(),"detected_game_langs":source_files::language_counts(&inputs),"min_event_sec":c.min_event_sec.max(0.0),"molotov_elim_before":c.molotov_elim_before.max(0.0),"ocr_unavailable_reason":"","output_dir":paths.directory,"merge":c.merge_enabled(inputs.single_file),"split_merge_by_target":c.split_targets(),"merge_outputs":merge_outputs,"merge_output":merge_outputs.first().and_then(|m|m.get("path")).cloned().unwrap_or(json!("")),"scan_mode":format!("{:?}",c.scan_mode).to_lowercase(),"full_scan":full_scan,"candidate_csv":candidates_path.as_ref().map(|p|p.display().to_string()).unwrap_or_default(),"candidate_csv_requested":c.candidate_csv.as_ref().map(|p|p.display().to_string()).unwrap_or_default(),"candidate_csv_used":candidates_path.as_ref().map(|p|p.display().to_string()).unwrap_or_default(),"candidate_events_csv":candidate_output,"profile":profile_path,"run_id":run_id,"cache_enabled":cache_dir.is_some(),"cache_hits":cache_hits,"cache_misses":cache_misses,"cache_write_failures":cache_write_failures,"concat_list":merge_outputs.first().and_then(|m|m.get("concat_list")).cloned().unwrap_or(json!("")),"originals_dir":originals_dir,"originals_moved":originals_moved,"originals_failed":originals_failed,"csv":csv_path,"merge_duration_sec":reports::round3(merge_duration),"merge_size_mb":(merge_size*10.0).round_ties_even()/10.0,"methods":reports::counts(&records,"Method"),"detectors":reports::counts(&records,"Detector"),"encoders":encoders,"profile_total_sec":0.0});
         let mut summary = summary;
         summary["ocr_providers"] = json!(providers);
         // Freeze once, after report preparation and CSV writes. Final timing
