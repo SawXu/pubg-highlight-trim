@@ -84,7 +84,6 @@ fn complete_cli_options_are_accepted_before_input_validation() {
         "0.3,0.66,0.7,0.75",
         "--ocr-width",
         "768",
-        "--no-brightness-gate",
         "--gate-mode",
         "light",
     ]);
@@ -95,12 +94,33 @@ fn complete_cli_options_are_accepted_before_input_validation() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(String::from_utf8_lossy(&out.stderr).contains("Input path does not exist"));
+
+    let out_no_gate = invoke(&["missing.mp4", "--no-brightness-gate"]);
+    assert_eq!(
+        out_no_gate.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&out_no_gate.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out_no_gate.stderr).contains("Input path does not exist"));
 }
 #[test]
 fn invalid_roi_and_mutually_exclusive_fast_paths_are_usage_errors() {
     for args in [
         vec!["missing.mp4", "--roi", "0.7,0,0.3,1"],
         vec!["missing.mp4", "--fast-path", "--no-fast-path"],
+        vec![
+            "missing.mp4",
+            "--no-brightness-gate",
+            "--brightness-gate-mode",
+            "full",
+        ],
+        vec![
+            "missing.mp4",
+            "--no-brightness-gate",
+            "--gate-mode",
+            "light",
+        ],
         vec!["missing.mp4", "--adaptive-step=-1"],
     ] {
         assert_eq!(invoke(&args).status.code(), Some(2));

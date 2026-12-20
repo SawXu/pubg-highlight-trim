@@ -64,6 +64,15 @@ pub enum GateMode {
     Light,
     None,
 }
+impl GateMode {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Light => "light",
+            Self::None => "none",
+        }
+    }
+}
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum OcrProviderMode {
@@ -346,11 +355,17 @@ pub struct Config {
     /// Minimum time interval in seconds between consecutive OCR calls on a video.
     #[arg(long, default_value = "0", value_parser = nonnegative, help_heading = "OCR")]
     pub ocr_min_interval: f64,
-    /// Disable the brightness pre-filter before running OCR on frames.
-    #[arg(long, help_heading = "OCR")]
+    /// Disable the brightness pre-filter before running OCR on frames; conflicts with --brightness-gate-mode.
+    #[arg(long, conflicts_with = "brightness_gate_mode", help_heading = "OCR")]
     pub no_brightness_gate: bool,
-    /// Brightness gate strictness (defaults to light when enabled).
-    #[arg(long, alias = "gate-mode", value_enum, help_heading = "OCR")]
+    /// Brightness gate strictness (defaults to light when enabled); conflicts with --no-brightness-gate.
+    #[arg(
+        long,
+        alias = "gate-mode",
+        value_enum,
+        conflicts_with = "no_brightness_gate",
+        help_heading = "OCR"
+    )]
     pub brightness_gate_mode: Option<GateMode>,
 
     /// Directory for persistent OCR scan cache (disabled when --no-fast-path is set).
@@ -390,6 +405,13 @@ impl Config {
             SamplingMode::Fixed
         } else {
             self.sampling_mode
+        }
+    }
+    pub fn effective_brightness_gate_mode(&self) -> GateMode {
+        if self.no_brightness_gate {
+            GateMode::None
+        } else {
+            self.brightness_gate_mode.unwrap_or(GateMode::Light)
         }
     }
 }
@@ -434,6 +456,63 @@ mod tests {
         assert!(
             checked >= 53,
             "expected at least 53 CLI arguments, found {checked}"
+        );
+    }
+
+    #[test]
+    fn no_brightness_gate_conflicts_with_brightness_gate_mode() {
+        use clap::{error::ErrorKind, Parser};
+
+        for args in [
+            vec![
+                "pubg-highlight-trim",
+                "--no-brightness-gate",
+                "--brightness-gate-mode",
+                "full",
+            ],
+            vec![
+                "pubg-highlight-trim",
+                "--no-brightness-gate",
+                "--gate-mode",
+                "light",
+            ],
+        ] {
+            let err = Config::try_parse_from(args).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
+        }
+    }
+
+    #[test]
+    fn effective_brightness_gate_mode_reflects_no_brightness_gate() {
+        use super::GateMode;
+        use clap::Parser;
+
+        let default_cfg = Config::try_parse_from(["pubg-highlight-trim"]).unwrap();
+        assert_eq!(
+            default_cfg.effective_brightness_gate_mode(),
+            GateMode::Light
+        );
+        assert_eq!(default_cfg.effective_brightness_gate_mode().code(), "light");
+
+        let disabled_cfg =
+            Config::try_parse_from(["pubg-highlight-trim", "--no-brightness-gate"]).unwrap();
+        assert_eq!(
+            disabled_cfg.effective_brightness_gate_mode(),
+            GateMode::None
+        );
+        assert_eq!(disabled_cfg.effective_brightness_gate_mode().code(), "none");
+
+        let full_cfg =
+            Config::try_parse_from(["pubg-highlight-trim", "--brightness-gate-mode", "full"])
+                .unwrap();
+        assert_eq!(full_cfg.effective_brightness_gate_mode(), GateMode::Full);
+
+        // Even when constructed programmatically with both set, no_brightness_gate wins cleanly.
+        let mut programmatic = full_cfg;
+        programmatic.no_brightness_gate = true;
+        assert_eq!(
+            programmatic.effective_brightness_gate_mode(),
+            GateMode::None
         );
     }
 }
