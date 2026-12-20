@@ -94,7 +94,7 @@ impl Default for OcrConfig {
 impl OcrConfig {
     pub fn validate(&self) -> Result<(), String> {
         for (name, roi) in [
-            ("roi", self.roi),
+            ("--roi", self.roi),
             ("assist_roi", self.assist_roi),
             ("brightness_gate_roi", self.brightness_gate_roi),
         ] {
@@ -112,32 +112,32 @@ impl OcrConfig {
             }
         }
         if !["full", "light", "none"].contains(&self.brightness_gate_mode.as_str()) {
-            return Err("brightness_gate_mode must be full, light, or none".into());
+            return Err("--brightness-gate-mode must be full, light, or none".into());
         }
         if !["fixed", "adaptive"].contains(&self.sampling_mode.as_str()) {
-            return Err("sampling_mode must be fixed or adaptive".into());
+            return Err("--sampling-mode must be fixed or adaptive".into());
         }
         if !self.scan_start.is_finite() || self.scan_start < 0.0 {
-            return Err("scan_start must be a finite non-negative number".into());
+            return Err("--scan-start must be a finite non-negative number".into());
         }
         if self
             .scan_end
             .is_some_and(|end| !end.is_finite() || end <= self.scan_start)
         {
-            return Err("scan_end must be greater than scan_start".into());
+            return Err("--scan-end must be greater than --scan-start".into());
         }
         if self.priority_window.iter().any(|&[start, end]| {
             !start.is_finite() || !end.is_finite() || start < 0.0 || end <= start
         }) {
-            return Err("priority windows must satisfy 0 <= start < end".into());
+            return Err("--priority-window values must satisfy 0 <= start < end".into());
         }
         for (name, value) in [
-            ("coarse_step", self.coarse_step),
-            ("candidate_step", self.candidate_step),
-            ("refine_step", self.refine_step),
+            ("--coarse-step", self.coarse_step),
+            ("--candidate-step", self.candidate_step),
+            ("--refine-step", self.refine_step),
             ("refine_search_step", self.refine_search_step),
             ("assist_step", self.assist_step),
-            ("adaptive_step", self.adaptive_step),
+            ("--adaptive-step", self.adaptive_step),
         ] {
             // Match the legacy positive-step check exactly. NaN/+infinity
             // produce the initial sample and terminate the range on the next
@@ -147,21 +147,21 @@ impl OcrConfig {
             }
         }
         for (name, value) in [
-            ("candidate_lookback", self.candidate_lookback),
-            ("candidate_lookahead", self.candidate_lookahead),
-            ("refine_before", self.refine_before),
-            ("refine_after", self.refine_after),
+            ("--candidate-lookback", self.candidate_lookback),
+            ("--candidate-lookahead", self.candidate_lookahead),
+            ("--refine-before", self.refine_before),
+            ("--refine-after", self.refine_after),
             ("assist_after", self.assist_after),
-            ("adaptive_window", self.adaptive_window),
-            ("ocr_min_interval", self.ocr_min_interval),
+            ("--adaptive-window", self.adaptive_window),
+            ("--ocr-min-interval", self.ocr_min_interval),
         ] {
             if !value.is_finite() || value < 0.0 {
                 return Err(format!("{name} must be a finite non-negative number"));
             }
         }
         for (name, value) in [
-            ("refine_max_seconds", self.refine_max_seconds),
-            ("assist_max_seconds", self.assist_max_seconds),
+            ("--refine-max-seconds", self.refine_max_seconds),
+            ("--assist-max-seconds", self.assist_max_seconds),
         ] {
             if value.is_some_and(|value| !value.is_finite() || value < 0.0) {
                 return Err(format!("{name} must be finite and non-negative or None"));

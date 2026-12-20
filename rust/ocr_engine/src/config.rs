@@ -109,6 +109,12 @@ fn ocr_provider(v: &str) -> Result<OcrProviderMode, String> {
         _ => Err("expected one of: auto, cpu, directml, directml-only (alias: dml)".into()),
     }
 }
+fn ocr_width(v: &str) -> Result<i32, String> {
+    v.parse::<i32>()
+        .ok()
+        .filter(|n| *n >= 0)
+        .ok_or_else(|| "--ocr-width must be a non-negative integer".into())
+}
 fn ocr_device(v: &str) -> Result<i32, String> {
     v.parse::<i32>()
         .ok()
@@ -142,6 +148,14 @@ fn nonnegative(v: &str) -> Result<f64, String> {
     let n = number(v)?;
     if n < 0.0 {
         Err("value must be a non-negative number".into())
+    } else {
+        Ok(n)
+    }
+}
+fn positive(v: &str) -> Result<f64, String> {
+    let n = number(v)?;
+    if n <= 0.0 {
+        Err("value must be a positive number".into())
     } else {
         Ok(n)
     }
@@ -284,37 +298,37 @@ pub struct Config {
     #[arg(long, value_name = "START:END", value_parser = window, help_heading = "Scan")]
     pub priority_window: Vec<[f64; 2]>,
     /// Start timestamp in seconds for OCR scanning.
-    #[arg(long, default_value = "0", value_parser = number, allow_hyphen_values = true, help_heading = "Scan")]
+    #[arg(long, default_value = "0", value_parser = nonnegative, allow_hyphen_values = true, help_heading = "Scan")]
     pub scan_start: f64,
     /// End timestamp in seconds for OCR scanning (default: end of video).
-    #[arg(long, value_parser = number, allow_hyphen_values = true, help_heading = "Scan")]
+    #[arg(long, value_parser = positive, allow_hyphen_values = true, help_heading = "Scan")]
     pub scan_end: Option<f64>,
     /// Frame sampling interval in seconds during coarse full-video scan.
-    #[arg(long, default_value = "4", value_parser = number, allow_hyphen_values = true, help_heading = "Scan")]
+    #[arg(long, default_value = "4", value_parser = positive, allow_hyphen_values = true, help_heading = "Scan")]
     pub coarse_step: f64,
     /// Seconds to look back before each candidate timestamp.
-    #[arg(long, default_value = "8", value_parser = number, allow_hyphen_values = true, help_heading = "Scan")]
+    #[arg(long, default_value = "8", value_parser = nonnegative, allow_hyphen_values = true, help_heading = "Scan")]
     pub candidate_lookback: f64,
     /// Seconds to look ahead after each candidate timestamp.
-    #[arg(long, default_value = "0.5", value_parser = number, allow_hyphen_values = true, help_heading = "Scan")]
+    #[arg(long, default_value = "0.5", value_parser = nonnegative, allow_hyphen_values = true, help_heading = "Scan")]
     pub candidate_lookahead: f64,
     /// Frame sampling interval in seconds within candidate windows.
-    #[arg(long, default_value = "4", value_parser = number, allow_hyphen_values = true, help_heading = "Scan")]
+    #[arg(long, default_value = "4", value_parser = positive, allow_hyphen_values = true, help_heading = "Scan")]
     pub candidate_step: f64,
     /// Seconds before a coarse hit to refine event start time.
-    #[arg(long, default_value = "6", value_parser = number, allow_hyphen_values = true, help_heading = "Scan")]
+    #[arg(long, default_value = "6", value_parser = nonnegative, allow_hyphen_values = true, help_heading = "Scan")]
     pub refine_before: f64,
     /// Seconds after a coarse hit to refine event end time.
-    #[arg(long, default_value = "0.4", value_parser = number, allow_hyphen_values = true, help_heading = "Scan")]
+    #[arg(long, default_value = "0.4", value_parser = nonnegative, allow_hyphen_values = true, help_heading = "Scan")]
     pub refine_after: f64,
     /// Frame sampling interval in seconds during event refinement.
-    #[arg(long, default_value = "0.5", value_parser = number, allow_hyphen_values = true, help_heading = "Scan")]
+    #[arg(long, default_value = "0.5", value_parser = positive, allow_hyphen_values = true, help_heading = "Scan")]
     pub refine_step: f64,
     /// Frame sampling strategy: fixed interval or adaptive step.
     #[arg(long, value_enum, default_value = "fixed", help_heading = "Scan")]
     pub sampling_mode: SamplingMode,
     /// Sampling interval in seconds used in adaptive mode near activity.
-    #[arg(long, default_value = "0.5", value_parser = nonnegative, help_heading = "Scan")]
+    #[arg(long, default_value = "0.5", value_parser = positive, help_heading = "Scan")]
     pub adaptive_step: f64,
     /// Window radius in seconds around activity for adaptive sampling.
     #[arg(long, default_value = "2", value_parser = nonnegative, help_heading = "Scan")]
@@ -345,6 +359,7 @@ pub struct Config {
     #[arg(
         long,
         default_value = "768",
+        value_parser = ocr_width,
         allow_hyphen_values = true,
         help_heading = "OCR"
     )]
