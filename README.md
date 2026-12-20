@@ -102,8 +102,8 @@ Run `pubg-highlight-trim --help` to see all options.
 | `--target` | `both` | Event to detect: `self-death` (enemies knocking/eliminating you), `own-kill` (you knocking/eliminating others), `both` |
 | `--game-lang` | `auto` | Game language profile; `auto` detects from NVIDIA Highlight filenames. Choices: `auto`, `zh-Hans`, `zh-Hant`, `en` |
 | `-o`, `--output-dir` | auto | Root output directory; individual trimmed clips are written under `clips\` |
-| `--before` | `5.0` | Seconds to keep before an event |
-| `--after` | `1.0` | Seconds to keep after an event |
+| `--before` / `--seconds-before` | `5.0` | Seconds to keep before an event |
+| `--after` / `--seconds-after` | `1.0` | Seconds to keep after an event |
 | `--min-event-sec` | `2.0` | Skip events earlier than this many seconds; `0` keeps opening events |
 | `--molotov-elim-before` | `10.0` | Seconds to keep before molotov/fire-bomb eliminations; `0` disables |
 | `--recursive` | off | Also search subdirectories |
@@ -111,10 +111,14 @@ Run `pubg-highlight-trim --help` to see all options.
 | `--merge [MERGED_MP4]` | folder default | Create a merged mp4; optionally set the output path |
 | `--no-merge` | file default | Skip merged mp4 output |
 | `--preserve-hdr` | off | Keep PQ/HLG HDR as HEVC Main10 instead of tone mapping to SDR BT.709 H.264 8-bit |
+| `--move-originals` | off | Move source videos that produced trimmed clips into an archive folder under the output directory (skipped in `--dry-run`) |
 | `--split-merge-by-target` | off | With `--target both`, merge self-death and own-kill clips into separate videos; default remains the mixed output |
 | `-y`, `--overwrite` | off | Overwrite output dir/merged file instead of creating unique names |
 | `--verbose` | off | Print startup settings and third-party OCR diagnostics; default output suppresses library noise |
 | `--profile` | off | Print per-source timings and final stage timings; `profile.json` is written even without this flag |
+| `--fast-path` | off | Enable adaptive sampling (overrides `--sampling-mode`) and default persistent scan cache at `<input_base>\.pubg_highlight_trim_cache` unless `--cache-dir` is set; conflicts with `--no-fast-path` |
+| `--no-fast-path` | off | Force `fixed` sampling (overrides `--sampling-mode`) and disable persistent scan caching even if `--cache-dir` is set; conflicts with `--fast-path` |
+| `--cache-dir` | none | Directory for persistent OCR scan cache; disabled by default unless `--fast-path` is set, and ignored when `--no-fast-path` is set |
 | `--jobs` | `auto` | Automatically use 1 or 2 per-video OCR workers based on source count, CPU, and available memory; use `1` to disable or a number to override |
 | `--trim-jobs` | `auto` | Independent Trim concurrency: `auto`, `1`, or `2`; auto conservatively selects 1, capped by planned clip count; dry-run/no-clips uses 0 |
 | `--ffmpeg` / `--ffprobe` | auto | Explicit path to ffmpeg.exe / ffprobe.exe |
@@ -131,8 +135,15 @@ OCR options (advanced):
 | `--coarse-step` | `4.0` | Seconds between coarse-scan frames |
 | `--candidate-lookback` / `--candidate-lookahead` | `8.0` / `0.5` | Time window around candidate hints |
 | `--candidate-step` | `4.0` | Seconds between candidate-scan frames |
+| `--sampling-mode` | `fixed` | Frame sampling strategy: `fixed` or `adaptive` (overridden by `--fast-path` / `--no-fast-path`) |
 | `--adaptive-step` | `0.5` | Seconds between samples after a coarse target hit; keeps event confirmation at 0.5-second precision |
 | `--adaptive-window` | `2.0` | Forward window after a coarse target hit to sample adaptively; backward confirmation uses refine |
+| `--ocr-max-calls` | none | Maximum number of OCR calls per source video (unlimited if omitted) |
+| `--ocr-min-interval` | `0.0` | Minimum interval in seconds between sampled OCR timestamps (`0` disables) |
+| `--refine-max-frames` | none | Maximum number of refine-stage OCR frames per source video (unlimited if omitted) |
+| `--assist-max-frames` | none | Maximum number of assist-stage OCR frames per source video (unlimited if omitted) |
+| `--refine-max-seconds` | none | Maximum refine-stage OCR time budget in seconds per source video (unlimited if omitted) |
+| `--assist-max-seconds` | none | Maximum assist-stage OCR time budget in seconds per source video (unlimited if omitted) |
 | `--refine-before` / `--refine-after` | `6.0` / `0.4` | Refine window around a coarse hit |
 | `--refine-step` | `0.5` | Seconds between refine-scan frames |
 | `--roi` | `0.30,0.66,0.70,0.75` | OCR crop ratios `x1,y1,x2,y2` |
@@ -140,7 +151,15 @@ OCR options (advanced):
 | `--ocr-provider` | `auto` | Inference mode: `auto`, `cpu`, `directml`, or `directml-only`; case-insensitive, `dml` aliases `directml` |
 | `--ocr-device-id` | `0` | Non-negative inference device index (0–2147483647), used by DirectML |
 | `--no-brightness-gate` | off | Disable the Rust bright outlined-text gate before coarse OCR |
-| `--brightness-gate-mode` | `light` | Gate strictness before coarse OCR: `light` only skips near-empty dark frames, `full` adds outlined-glyph and horizontal-structure checks, `none` disables filtering |
+| `--brightness-gate-mode` / `--gate-mode` | `light` | Gate strictness before coarse OCR: `light` only skips near-empty dark frames, `full` adds outlined-glyph and horizontal-structure checks, `none` disables filtering |
+
+### Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| `0` | Success: run completed with at least one included event, or `--help` / `--version` was printed |
+| `1` | Runtime error: initialization, input/output, FFmpeg, OCR, or cancellation error (`ERROR ...` printed to stderr) |
+| `2` | CLI argument parsing error (invalid/conflicting arguments, exits before creating `summary.json`), or run completed normally with `0` included events (`summary.json` is written) |
 
 ### Performance, progress, and validation
 
