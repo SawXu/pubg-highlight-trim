@@ -536,7 +536,7 @@ mod production {
         let mut phases = PhaseTimings::default();
         let run_id = run_id();
         if c.ocr_width < 0 {
-            return Err("OCR widths must be non-negative".into());
+            return Err("--ocr-width must be a non-negative integer".into());
         }
         let inputs = source_files::select(&c)?;
         let paths = OutputPaths::plan(&c, &inputs).map_err(|e| e.to_string())?;
@@ -576,6 +576,16 @@ mod production {
             crate::config::ScanMode::Auto => !candidates_path.as_ref().is_some_and(|p| p.exists()),
         };
         if c.verbose {
+            for (flag, value) in [
+                ("--before", c.before),
+                ("--after", c.after),
+                ("--min-event-sec", c.min_event_sec),
+                ("--molotov-elim-before", c.molotov_elim_before),
+            ] {
+                if value < 0.0 {
+                    eprintln!("Notice: {flag}={value} is negative and will be clamped to 0.0.");
+                }
+            }
             eprintln!("windows_only=true\nsources={}\ndetector=ocr\ngame_lang={}\ndetected_game_langs={}\ntarget={}\nmin_event_sec={:.3}\nmolotov_elim_before={:.3}\nffmpeg={}\noutput_dir={}\nmerge_output={}\nmerge={}\njobs={}{}\nfast_path={}\nbrightness_gate_mode={}\ncache_dir={}\nscan_mode={}\nfull_scan={}\ncandidate_csv={}",inputs.sources.len(),c.game_lang.code(),source_files::language_counts(&inputs).into_iter().map(|(k,v)|format!("{k}:{v}")).collect::<Vec<_>>().join(","),c.target.code(),c.min_event_sec.max(0.0),c.molotov_elim_before.max(0.0),tools.ffmpeg.display(),paths.directory.display(),paths.merged.display(),c.merge_enabled(inputs.single_file),jobs,if c.jobs=="auto"{" (auto)"}else{""},c.fast_path,c.effective_brightness_gate_mode().code(),cache_dir.as_ref().map(|p|p.display().to_string()).unwrap_or_default(),format!("{:?}",c.scan_mode).to_lowercase(),full_scan,candidates_path.as_ref().map(|p|p.display().to_string()).unwrap_or_default());
         }
         let ffmpeg_version = tools.version_token();
