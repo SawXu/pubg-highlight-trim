@@ -22,6 +22,9 @@ fn invoke(args: &[&str]) -> Output {
 }
 #[test]
 fn complete_cli_options_are_accepted_before_input_validation() {
+    let root = dir();
+    let hints = root.join("hints.csv");
+    fs::write(&hints, "Name,EventSec\r\n").unwrap();
     let out = invoke(&[
         "missing.mp4",
         "--recursive",
@@ -38,7 +41,7 @@ fn complete_cli_options_are_accepted_before_input_validation() {
         "--ffmpeg",
         "ffmpeg.exe",
         "--candidate-csv",
-        "hints.csv",
+        hints.to_str().unwrap(),
         "--no-auto-candidate-csv",
         "--scan-mode",
         "full",
@@ -94,7 +97,6 @@ fn complete_cli_options_are_accepted_before_input_validation() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(String::from_utf8_lossy(&out.stderr).contains("Input path does not exist"));
-
     let out_no_gate = invoke(&["missing.mp4", "--no-brightness-gate"]);
     assert_eq!(
         out_no_gate.status.code(),
@@ -103,6 +105,7 @@ fn complete_cli_options_are_accepted_before_input_validation() {
         String::from_utf8_lossy(&out_no_gate.stderr)
     );
     assert!(String::from_utf8_lossy(&out_no_gate.stderr).contains("Input path does not exist"));
+    let _ = fs::remove_dir_all(&root);
 }
 #[test]
 fn invalid_roi_and_mutually_exclusive_fast_paths_are_usage_errors() {
