@@ -297,3 +297,23 @@ fn archiving_exact_paths_does_not_move_an_unprocessed_same_basename() {
         .unwrap()
         .starts_with(b"\xef\xbb\xbf"));
 }
+#[test]
+fn dry_run_with_overwrite_never_deletes_existing_output_directory() {
+    let t = Temp::new();
+    let src = t.file("source.mp4");
+    let existing_file = t.file("output/previous_result.mp4");
+    let existing_dir = existing_file.parent().unwrap();
+    let c = config(&[
+        src.to_str().unwrap(),
+        "--dry-run",
+        "-y",
+        "-o",
+        existing_dir.to_str().unwrap(),
+    ]);
+    let inputs = select(&c).unwrap();
+    let paths = OutputPaths::plan(&c, &inputs).unwrap();
+    assert_ne!(paths.directory, existing_dir);
+    paths.prepare(&c, &inputs).unwrap();
+    assert_eq!(fs::read(&existing_file).unwrap(), b"original fixture");
+    assert!(paths.directory.is_dir());
+}
