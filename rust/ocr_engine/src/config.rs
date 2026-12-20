@@ -182,121 +182,188 @@ fn serialize_merge<S: Serializer>(v: &Option<Option<PathBuf>>, s: S) -> Result<S
     bin_name = "pubg-highlight-trim",
     version,
     args_override_self = true,
-    about = "Trim PUBG NVIDIA Highlight clips around OCR-detected knock/elimination events."
+    about = "Trim PUBG NVIDIA Highlight clips around OCR-detected knock/elimination events.",
+    after_help = "\
+Examples:
+  # Scan a folder of NVIDIA Highlights and merge clips into an output folder
+  pubg-highlight-trim \"D:\\Videos\\PUBG\" -o \"D:\\Clips\"
+
+  # Dry-run on a single clip to inspect OCR detections without trimming
+  pubg-highlight-trim clip.mp4 --dry-run --verbose
+
+  # Keep only own kills, extend pre-roll to 8s, and preserve HDR
+  pubg-highlight-trim \"D:\\Videos\\PUBG\" --target own-kill --before 8 --preserve-hdr"
 )]
 pub struct Config {
+    /// Input video file or directory containing PUBG highlight clips (default: current directory).
     pub input: Option<PathBuf>,
-    #[arg(long,num_args=1..,action=clap::ArgAction::Set)]
+
+    /// Explicit video file paths to process (bypasses directory target filtering).
+    #[arg(long, num_args = 1.., action = clap::ArgAction::Set, help_heading = "Input")]
     pub files: Vec<PathBuf>,
-    #[arg(short = 'o', long)]
-    pub output_dir: Option<PathBuf>,
-    #[arg(long, value_enum, default_value = "both")]
-    pub target: Target,
-    #[arg(long, value_enum, default_value = "auto")]
-    pub game_lang: GameLanguage,
-    #[arg(long,alias="seconds-before",default_value="5",value_parser=number,allow_hyphen_values=true)]
-    pub before: f64,
-    #[arg(long,alias="seconds-after",default_value="1",value_parser=number,allow_hyphen_values=true)]
-    pub after: f64,
-    #[arg(long,default_value="2",value_parser=number,allow_hyphen_values=true)]
-    pub min_event_sec: f64,
-    #[arg(long,default_value="10",value_parser=number,allow_hyphen_values=true)]
-    pub molotov_elim_before: f64,
-    #[arg(long)]
+    /// Recursively search subdirectories when scanning an input directory.
+    #[arg(long, help_heading = "Input")]
     pub recursive: bool,
-    #[arg(long, alias = "scan-only")]
-    pub dry_run: bool,
-    #[arg(long,default_value="auto",value_parser=jobs)]
-    pub jobs: String,
-    /// Trim concurrency, independent of OCR jobs. Auto conservatively uses one worker.
-    #[arg(long, default_value = "auto", value_parser = ["auto", "1", "2"])]
-    pub trim_jobs: String,
-    #[arg(long,num_args=0..=1,conflicts_with="no_merge")]
+    /// Highlight event types to detect and keep.
+    #[arg(long, value_enum, default_value = "both", help_heading = "Input")]
+    pub target: Target,
+    /// PUBG UI language for OCR matching (auto infers from filenames).
+    #[arg(long, value_enum, default_value = "auto", help_heading = "Input")]
+    pub game_lang: GameLanguage,
+    /// CSV file with pre-computed candidate timestamps (in seconds) to guide scanning.
+    #[arg(long, help_heading = "Input")]
+    pub candidate_csv: Option<PathBuf>,
+    /// Disable automatic lookup of a sibling candidate CSV file.
+    #[arg(long, help_heading = "Input")]
+    pub no_auto_candidate_csv: bool,
+
+    /// Directory for trimmed clips, merged videos, and run reports.
+    #[arg(short = 'o', long, help_heading = "Output")]
+    pub output_dir: Option<PathBuf>,
+    /// Merge trimmed clips into one video (optional output path; default on for multi-file runs).
+    #[arg(long, num_args = 0..=1, conflicts_with = "no_merge", help_heading = "Output")]
     #[serde(serialize_with = "serialize_merge")]
     pub merge: Option<Option<PathBuf>>,
-    #[arg(long)]
+    /// Disable merging trimmed clips into a combined video.
+    #[arg(long, help_heading = "Output")]
     pub no_merge: bool,
-    #[arg(long)]
+    /// Write separate merged videos for self-death and own-kill when --target is both.
+    #[arg(long, help_heading = "Output")]
     pub split_merge_by_target: bool,
-    #[arg(short = 'y', long)]
+    /// Overwrite existing output directory and files instead of creating unique names.
+    #[arg(short = 'y', long, help_heading = "Output")]
     pub overwrite: bool,
     /// Keep HDR PQ/HLG as HEVC Main10 instead of tone mapping to SDR BT.709.
-    #[arg(long)]
+    #[arg(long, help_heading = "Output")]
     pub preserve_hdr: bool,
-    #[arg(long)]
+    /// Archive processed source videos into the output directory after trimming (skipped in --dry-run).
+    #[arg(long, help_heading = "Output")]
     pub move_originals: bool,
-    #[arg(long)]
-    pub verbose: bool,
-    #[arg(long)]
-    pub profile: bool,
-    #[arg(long, conflicts_with = "no_fast_path")]
-    pub fast_path: bool,
-    #[arg(long)]
-    pub no_fast_path: bool,
-    #[arg(long)]
-    pub cache_dir: Option<PathBuf>,
-    #[arg(long)]
-    pub ffmpeg: Option<PathBuf>,
-    #[arg(long)]
-    pub ffprobe: Option<PathBuf>,
-    #[arg(long)]
-    pub candidate_csv: Option<PathBuf>,
-    #[arg(long)]
-    pub no_auto_candidate_csv: bool,
-    #[arg(long, value_enum, default_value = "auto")]
+    /// Run OCR detection and write reports without trimming, merging, or moving originals.
+    #[arg(long, alias = "scan-only", help_heading = "Output")]
+    pub dry_run: bool,
+
+    /// Seconds to include before each detected event.
+    #[arg(long, alias = "seconds-before", default_value = "5", value_parser = number, allow_hyphen_values = true, help_heading = "Clip & Trim")]
+    pub before: f64,
+    /// Seconds to include after each detected event.
+    #[arg(long, alias = "seconds-after", default_value = "1", value_parser = number, allow_hyphen_values = true, help_heading = "Clip & Trim")]
+    pub after: f64,
+    /// Minimum event timestamp in seconds; earlier detections are ignored.
+    #[arg(long, default_value = "2", value_parser = number, allow_hyphen_values = true, help_heading = "Clip & Trim")]
+    pub min_event_sec: f64,
+    /// Seconds before a Molotov elimination event to start the clip.
+    #[arg(long, default_value = "10", value_parser = number, allow_hyphen_values = true, help_heading = "Clip & Trim")]
+    pub molotov_elim_before: f64,
+    /// Concurrent OCR scan workers ("auto" or a positive integer).
+    #[arg(long, default_value = "auto", value_parser = jobs, help_heading = "Clip & Trim")]
+    pub jobs: String,
+    /// Trim concurrency, independent of OCR jobs. Auto conservatively uses one worker.
+    #[arg(long, default_value = "auto", value_parser = ["auto", "1", "2"], help_heading = "Clip & Trim")]
+    pub trim_jobs: String,
+
+    /// Scan coverage strategy: auto (fast if candidate CSV exists), fast, or full.
+    #[arg(long, value_enum, default_value = "auto", help_heading = "Scan")]
     pub scan_mode: ScanMode,
-    #[arg(long,value_parser=window)]
+    /// Extra priority scan window as start:end seconds (appended to default 31:43 and 45:53 windows).
+    #[arg(long, value_name = "START:END", value_parser = window, help_heading = "Scan")]
     pub priority_window: Vec<[f64; 2]>,
-    #[arg(long,default_value="0",value_parser=number,allow_hyphen_values=true)]
+    /// Start timestamp in seconds for OCR scanning.
+    #[arg(long, default_value = "0", value_parser = number, allow_hyphen_values = true, help_heading = "Scan")]
     pub scan_start: f64,
-    #[arg(long,value_parser=number,allow_hyphen_values=true)]
+    /// End timestamp in seconds for OCR scanning (default: end of video).
+    #[arg(long, value_parser = number, allow_hyphen_values = true, help_heading = "Scan")]
     pub scan_end: Option<f64>,
-    #[arg(long,default_value="4",value_parser=number,allow_hyphen_values=true)]
+    /// Frame sampling interval in seconds during coarse full-video scan.
+    #[arg(long, default_value = "4", value_parser = number, allow_hyphen_values = true, help_heading = "Scan")]
     pub coarse_step: f64,
-    #[arg(long,default_value="8",value_parser=number,allow_hyphen_values=true)]
+    /// Seconds to look back before each candidate timestamp.
+    #[arg(long, default_value = "8", value_parser = number, allow_hyphen_values = true, help_heading = "Scan")]
     pub candidate_lookback: f64,
-    #[arg(long,default_value="0.5",value_parser=number,allow_hyphen_values=true)]
+    /// Seconds to look ahead after each candidate timestamp.
+    #[arg(long, default_value = "0.5", value_parser = number, allow_hyphen_values = true, help_heading = "Scan")]
     pub candidate_lookahead: f64,
-    #[arg(long,default_value="4",value_parser=number,allow_hyphen_values=true)]
+    /// Frame sampling interval in seconds within candidate windows.
+    #[arg(long, default_value = "4", value_parser = number, allow_hyphen_values = true, help_heading = "Scan")]
     pub candidate_step: f64,
-    #[arg(long,default_value="6",value_parser=number,allow_hyphen_values=true)]
+    /// Seconds before a coarse hit to refine event start time.
+    #[arg(long, default_value = "6", value_parser = number, allow_hyphen_values = true, help_heading = "Scan")]
     pub refine_before: f64,
-    #[arg(long,default_value="0.4",value_parser=number,allow_hyphen_values=true)]
+    /// Seconds after a coarse hit to refine event end time.
+    #[arg(long, default_value = "0.4", value_parser = number, allow_hyphen_values = true, help_heading = "Scan")]
     pub refine_after: f64,
-    #[arg(long,default_value="0.5",value_parser=number,allow_hyphen_values=true)]
+    /// Frame sampling interval in seconds during event refinement.
+    #[arg(long, default_value = "0.5", value_parser = number, allow_hyphen_values = true, help_heading = "Scan")]
     pub refine_step: f64,
-    #[arg(long, value_enum, default_value = "fixed")]
+    /// Frame sampling strategy: fixed interval or adaptive step.
+    #[arg(long, value_enum, default_value = "fixed", help_heading = "Scan")]
     pub sampling_mode: SamplingMode,
-    #[arg(long,default_value="0.5",value_parser=nonnegative)]
+    /// Sampling interval in seconds used in adaptive mode near activity.
+    #[arg(long, default_value = "0.5", value_parser = nonnegative, help_heading = "Scan")]
     pub adaptive_step: f64,
-    #[arg(long,default_value="2",value_parser=nonnegative)]
+    /// Window radius in seconds around activity for adaptive sampling.
+    #[arg(long, default_value = "2", value_parser = nonnegative, help_heading = "Scan")]
     pub adaptive_window: f64,
-    #[arg(long)]
-    pub ocr_max_calls: Option<usize>,
-    #[arg(long,default_value="0",value_parser=nonnegative)]
-    pub ocr_min_interval: f64,
-    #[arg(long)]
+    /// Enable adaptive sampling (--sampling-mode adaptive); conflicts with --no-fast-path.
+    #[arg(long, conflicts_with = "no_fast_path", help_heading = "Scan")]
+    pub fast_path: bool,
+    /// Force fixed sampling (--sampling-mode fixed) and disable persistent scan cache.
+    #[arg(long, help_heading = "Scan")]
+    pub no_fast_path: bool,
+    /// Maximum number of frames to evaluate during refinement per event.
+    #[arg(long, help_heading = "Scan")]
     pub refine_max_frames: Option<usize>,
-    #[arg(long)]
+    /// Maximum number of frames to evaluate during assist verification.
+    #[arg(long, help_heading = "Scan")]
     pub assist_max_frames: Option<usize>,
-    #[arg(long,value_parser=nonnegative)]
+    /// Maximum wall-clock seconds budget for refinement per video.
+    #[arg(long, value_parser = nonnegative, help_heading = "Scan")]
     pub refine_max_seconds: Option<f64>,
-    #[arg(long,value_parser=nonnegative)]
+    /// Maximum wall-clock seconds budget for assist verification per video.
+    #[arg(long, value_parser = nonnegative, help_heading = "Scan")]
     pub assist_max_seconds: Option<f64>,
-    #[arg(long,default_value="0.30,0.66,0.70,0.75",value_parser=roi)]
+
+    /// Normalized crop region x1,y1,x2,y2 (ratios in 0..1) for HUD text OCR.
+    #[arg(long, value_name = "X1,Y1,X2,Y2", default_value = "0.30,0.66,0.70,0.75", value_parser = roi, help_heading = "OCR")]
     pub roi: [f64; 4],
-    #[arg(long, default_value = "768", allow_hyphen_values = true)]
+    /// Target width in pixels when resizing the cropped ROI before OCR.
+    #[arg(long, default_value = "768", allow_hyphen_values = true, help_heading = "OCR")]
     pub ocr_width: i32,
     /// OCR inference mode (auto tries DirectML, falling back to CPU).
-    #[arg(long, env = "PUBG_OCR_PROVIDER", default_value = "auto", value_parser = ocr_provider)]
+    #[arg(long, env = "PUBG_OCR_PROVIDER", default_value = "auto", value_parser = ocr_provider, help_heading = "OCR")]
     pub ocr_provider: OcrProviderMode,
     /// Inference device index; CLI overrides the legacy environment variable.
-    #[arg(long, env = "PUBG_OCR_DIRECTML_DEVICE_ID", default_value = "0", value_parser = ocr_device, allow_hyphen_values = true)]
+    #[arg(long, env = "PUBG_OCR_DIRECTML_DEVICE_ID", default_value = "0", value_parser = ocr_device, allow_hyphen_values = true, help_heading = "OCR")]
     pub ocr_device_id: i32,
-    #[arg(long)]
+    /// Maximum number of OCR inference calls allowed per video.
+    #[arg(long, help_heading = "OCR")]
+    pub ocr_max_calls: Option<usize>,
+    /// Minimum time interval in seconds between consecutive OCR calls on a video.
+    #[arg(long, default_value = "0", value_parser = nonnegative, help_heading = "OCR")]
+    pub ocr_min_interval: f64,
+    /// Disable the brightness pre-filter before running OCR on frames.
+    #[arg(long, help_heading = "OCR")]
     pub no_brightness_gate: bool,
-    #[arg(long, alias = "gate-mode", value_enum)]
+    /// Brightness gate strictness (defaults to light when enabled).
+    #[arg(long, alias = "gate-mode", value_enum, help_heading = "OCR")]
     pub brightness_gate_mode: Option<GateMode>,
+
+    /// Directory for persistent OCR scan cache (disabled when --no-fast-path is set).
+    #[arg(long, help_heading = "Cache & Tools")]
+    pub cache_dir: Option<PathBuf>,
+    /// Path to the ffmpeg executable (defaults to bundled or PATH lookup).
+    #[arg(long, help_heading = "Cache & Tools")]
+    pub ffmpeg: Option<PathBuf>,
+    /// Path to the ffprobe executable (defaults to bundled or PATH lookup).
+    #[arg(long, help_heading = "Cache & Tools")]
+    pub ffprobe: Option<PathBuf>,
+
+    /// Print detailed configuration, per-file scan logs, and ffmpeg diagnostics.
+    #[arg(long, help_heading = "Diagnostics")]
+    pub verbose: bool,
+    /// Emit per-stage and per-file timing breakdowns to stdout.
+    #[arg(long, help_heading = "Diagnostics")]
+    pub profile: bool,
 }
 impl Config {
     /// argparse's append action retains its default windows when flags are supplied.
@@ -319,5 +386,49 @@ impl Config {
         } else {
             self.sampling_mode
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Config;
+    use clap::CommandFactory;
+
+    #[test]
+    fn all_cli_arguments_have_help_text_and_sections() {
+        let cmd = Config::command();
+        let after_help = cmd
+            .get_after_help()
+            .map(|h| h.to_string())
+            .unwrap_or_default();
+        assert!(
+            after_help.contains("Examples:"),
+            "after_help should contain Examples:"
+        );
+
+        let mut checked = 0usize;
+        for arg in cmd.get_arguments() {
+            let id = arg.get_id().as_str();
+            if id == "help" || id == "version" {
+                continue;
+            }
+            let help = arg
+                .get_help()
+                .map(|h| h.to_string())
+                .unwrap_or_default();
+            assert!(
+                !help.trim().is_empty(),
+                "CLI argument `{id}` is missing help text"
+            );
+            if arg.get_long().is_some() {
+                assert!(
+                    arg.get_help_heading().is_some(),
+                    "CLI option `--{}` is missing a help_heading",
+                    arg.get_long().unwrap()
+                );
+            }
+            checked += 1;
+        }
+        assert!(checked >= 53, "expected at least 53 CLI arguments, found {checked}");
     }
 }
