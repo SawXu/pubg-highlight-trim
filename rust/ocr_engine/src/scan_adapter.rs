@@ -175,6 +175,9 @@ mod production {
         fn health(&self, frame: &Self::Frame) -> scanner::Health {
             crate::frame::health(frame)
         }
+        fn frame_bytes(&self, frame: &Self::Frame) -> usize {
+            frame.pixels().len()
+        }
         fn failure_kind(&self) -> scanner::ScanFailureKind {
             self.failure_kind
         }

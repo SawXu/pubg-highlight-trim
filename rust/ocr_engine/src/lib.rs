@@ -18,10 +18,12 @@ pub mod source_files;
 
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Instant, SystemTime};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Provider {
@@ -781,6 +783,67 @@ impl fmt::Display for EngineError {
 }
 impl std::error::Error for EngineError {}
 
+#[derive(Clone, Debug)]
+struct CachedFileHash {
+    len: u64,
+    modified: Option<SystemTime>,
+    sha256: String,
+}
+
+static MANIFEST_HASH_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedFileHash>>> = OnceLock::new();
+
+#[cfg(test)]
+static MANIFEST_HASH_COMPUTATIONS: OnceLock<Mutex<HashMap<PathBuf, usize>>> = OnceLock::new();
+
+#[cfg(test)]
+fn hash_computations_for(path: &Path) -> usize {
+    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    MANIFEST_HASH_COMPUTATIONS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&canonical)
+        .copied()
+        .unwrap_or(0)
+}
+
+fn file_sha256_cached(path: &Path) -> Result<String, EngineError> {
+    let meta = fs::metadata(path).map_err(|_| EngineError::MissingModel(path.to_path_buf()))?;
+    let len = meta.len();
+    let modified = meta.modified().ok();
+    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let cache = MANIFEST_HASH_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(entry) = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&canonical)
+    {
+        if entry.len == len && entry.modified == modified {
+            return Ok(entry.sha256.clone());
+        }
+    }
+    let bytes = fs::read(path).map_err(|_| EngineError::MissingModel(path.to_path_buf()))?;
+    let actual = format!("{:x}", Sha256::digest(bytes));
+    #[cfg(test)]
+    {
+        let counts = MANIFEST_HASH_COMPUTATIONS.get_or_init(|| Mutex::new(HashMap::new()));
+        *counts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(canonical.clone())
+            .or_insert(0) += 1;
+    }
+    cache.lock().unwrap_or_else(|e| e.into_inner()).insert(
+        canonical,
+        CachedFileHash {
+            len,
+            modified,
+            sha256: actual.clone(),
+        },
+    );
+    Ok(actual)
+}
+
 fn validate_manifest(dir: &Path, manifest: &ModelManifest) -> Result<(), EngineError> {
     for (name, expected) in [
         (&manifest.detector_file, &manifest.detector_sha256),
@@ -788,8 +851,7 @@ fn validate_manifest(dir: &Path, manifest: &ModelManifest) -> Result<(), EngineE
         (&manifest.dictionary_file, &manifest.dictionary_sha256),
     ] {
         let path = dir.join(name);
-        let bytes = fs::read(&path).map_err(|_| EngineError::MissingModel(path.clone()))?;
-        let actual = format!("{:x}", Sha256::digest(bytes));
+        let actual = file_sha256_cached(&path)?;
         if expected.len() != 64 || !expected.eq_ignore_ascii_case(&actual) {
             return Err(EngineError::HashMismatch {
                 path,
@@ -1089,6 +1151,89 @@ mod tests {
         let manifest = ModelManifest::from_json_file(&path).unwrap();
         assert_eq!(manifest.model_version, "PP-OCRv6_medium_onnx");
         assert_eq!(manifest.detector_sha256.len(), 64);
+    }
+
+    #[test]
+    fn manifest_validation_caches_sha256_and_invalidates_on_file_change() {
+        let dir = std::env::temp_dir().join(format!(
+            "pubg_ocr_manifest_cache_test_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let det = b"det-model-v1";
+        let rec = b"rec-model-v1";
+        let dict = b"dict-v1";
+        fs::write(dir.join("det.onnx"), det).unwrap();
+        fs::write(dir.join("rec.onnx"), rec).unwrap();
+        fs::write(dir.join("dict.txt"), dict).unwrap();
+
+        let mut manifest = ModelManifest {
+            model_version: "test-v1".into(),
+            detector_file: "det.onnx".into(),
+            detector_sha256: format!("{:x}", Sha256::digest(det)),
+            recognizer_file: "rec.onnx".into(),
+            recognizer_sha256: format!("{:x}", Sha256::digest(rec)),
+            dictionary_file: "dict.txt".into(),
+            dictionary_sha256: format!("{:x}", Sha256::digest(dict)),
+        };
+
+        let det_path = dir.join("det.onnx");
+        let rec_path = dir.join("rec.onnx");
+        let dict_path = dir.join("dict.txt");
+        let total_hashes = || {
+            hash_computations_for(&det_path)
+                + hash_computations_for(&rec_path)
+                + hash_computations_for(&dict_path)
+        };
+
+        assert_eq!(total_hashes(), 0);
+        validate_manifest(&dir, &manifest).unwrap();
+        assert_eq!(total_hashes(), 3);
+
+        // Repeated validation and engine creations should reuse the cached hashes.
+        validate_manifest(&dir, &manifest).unwrap();
+        let _engine1 = OcrEngine::new(
+            OcrEngineConfig {
+                provider: Provider::Cpu,
+                model_dir: dir.clone(),
+                manifest: manifest.clone(),
+                allow_provider_fallback: true,
+            },
+            Fake,
+        )
+        .unwrap();
+        let _engine2 = OcrEngine::new(
+            OcrEngineConfig {
+                provider: Provider::Cpu,
+                model_dir: dir.clone(),
+                manifest: manifest.clone(),
+                allow_provider_fallback: true,
+            },
+            Fake,
+        )
+        .unwrap();
+        assert_eq!(total_hashes(), 3);
+
+        // Modifying a file must not hit the stale cached hash.
+        let det_v2 = b"det-model-v2-modified-bytes";
+        fs::write(&det_path, det_v2).unwrap();
+        assert!(matches!(
+            validate_manifest(&dir, &manifest),
+            Err(EngineError::HashMismatch { .. })
+        ));
+        assert_eq!(hash_computations_for(&det_path), 2);
+        assert_eq!(total_hashes(), 4);
+
+        // Updating the manifest to match the modified file should succeed from cache.
+        manifest.detector_sha256 = format!("{:x}", Sha256::digest(det_v2));
+        validate_manifest(&dir, &manifest).unwrap();
+        assert_eq!(total_hashes(), 4);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[cfg(feature = "onnx")]
