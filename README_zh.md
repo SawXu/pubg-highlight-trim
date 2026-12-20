@@ -94,8 +94,8 @@ HDR PQ/HLG 默认在线性光空间进行色调映射，输出 SDR BT.709 H.264 
 | `--target` | `both` | 检测事件：`self-death`（敌人击倒/淘汰你）、`own-kill`（你击倒/淘汰敌人）、`both`（两者） |
 | `--game-lang` | `auto` | 游戏语言配置；`auto` 从 NVIDIA Highlight 文件名自动识别。可选：`auto`、`zh-Hans`、`zh-Hant`、`en` |
 | `-o`, `--output-dir` | 自动 | 本次运行的 output 根目录；逐段 Trim 视频写入其下的 `clips/` 子目录 |
-| `--before` | `5.0` | 事件前保留秒数 |
-| `--after` | `1.0` | 事件后保留秒数 |
+| `--before` / `--seconds-before` | `5.0` | 事件前保留秒数 |
+| `--after` / `--seconds-after` | `1.0` | 事件后保留秒数 |
 | `--min-event-sec` | `2.0` | 跳过早于该秒数的事件；`0` 保留开场事件 |
 | `--molotov-elim-before` | `10.0` | 燃烧瓶 / 火瓶淘汰事件前保留秒数；`0` 禁用 |
 | `--recursive` | 关 | 同时搜索子目录 |
@@ -103,10 +103,14 @@ HDR PQ/HLG 默认在线性光空间进行色调映射，输出 SDR BT.709 H.264 
 | `--merge [MERGED_MP4]` | 文件夹默认开 | 生成合并 mp4；可指定输出路径 |
 | `--no-merge` | 单文件默认关 | 不生成合并 mp4 |
 | `--preserve-hdr` | 关 | 保留 PQ/HLG 的 HEVC Main10 HDR 路径，不映射为 SDR BT.709 H.264 8bit |
+| `--move-originals` | 关 | 将已生成裁剪片段的源视频移动到输出目录下的归档文件夹（`--dry-run` 时跳过） |
 | `--split-merge-by-target` | 关 | `--target both` 时按被击杀/击杀分别生成合并视频；默认关闭以保持混合输出兼容 |
 | `-y`, `--overwrite` | 关 | 覆盖输出目录 / 合并文件，而非生成唯一名称 |
 | `--verbose` | 关 | 打印启动配置和第三方 OCR 诊断；默认输出会抑制依赖库噪声 |
 | `--profile` | 关 | 打印逐源耗时和最终阶段耗时；不加此参数也会写入 `profile.json` |
+| `--fast-path` | 关 | 启用 `adaptive` 采样（覆盖 `--sampling-mode`），并在未指定 `--cache-dir` 时默认启用 `<输入根目录>\.pubg_highlight_trim_cache` 持久化缓存；与 `--no-fast-path` 互斥 |
+| `--no-fast-path` | 关 | 强制使用 `fixed` 采样（覆盖 `--sampling-mode`），并彻底禁用持久化扫描缓存（即使同时指定了 `--cache-dir` 也会被忽略）；与 `--fast-path` 互斥 |
+| `--cache-dir` | 无 | 持久化 OCR 扫描缓存目录；默认关闭（除非开启 `--fast-path`），且在指定 `--no-fast-path` 时被忽略 |
 | `--jobs` | `auto` | 根据视频数量、CPU 和可用内存自动选择 1 或 2 个 OCR worker；用 `1` 关闭并行，也可手动覆盖 |
 | `--trim-jobs` | `auto` | 独立的 Trim 并行度，仅接受 `auto`、`1`、`2`；auto 保守选 1，实际不超过计划片段数；dry-run/无片段为 0 |
 | `--ffmpeg` / `--ffprobe` | 自动 | 显式指定 ffmpeg.exe / ffprobe.exe 路径 |
@@ -123,16 +127,31 @@ OCR 选项（进阶）：
 | `--coarse-step` | `4.0` | 粗扫描帧间隔（秒） |
 | `--candidate-lookback` / `--candidate-lookahead` | `8.0` / `0.5` | 候选提示前后的时间窗口 |
 | `--candidate-step` | `4.0` | 候选扫描帧间隔（秒） |
+| `--sampling-mode` | `fixed` | 帧采样策略：`fixed` 或 `adaptive`（会被 `--fast-path` / `--no-fast-path` 覆盖） |
 | `--adaptive-step` | `0.5` | 粗扫描命中后自适应采样间隔（秒） |
 | `--adaptive-window` | `2.0` | 粗扫描命中后的前向自适应采样窗口（秒） |
+| `--ocr-max-calls` | 无 | 单个源视频的最大 OCR 调用次数（省略则不限） |
+| `--ocr-min-interval` | `0.0` | 两次 OCR 采样时间戳之间的最小间隔（秒，`0` 禁用） |
+| `--refine-max-frames` | 无 | 单个源视频精修阶段的最大 OCR 帧数（省略则不限） |
+| `--assist-max-frames` | 无 | 单个源视频辅助阶段的最大 OCR 帧数（省略则不限） |
+| `--refine-max-seconds` | 无 | 单个源视频精修阶段的最大 OCR 耗时预算（秒，省略则不限） |
+| `--assist-max-seconds` | 无 | 单个源视频辅助阶段的最大 OCR 耗时预算（秒，省略则不限） |
 | `--refine-before` / `--refine-after` | `6.0` / `0.4` | 粗命中后的精修窗口 |
 | `--refine-step` | `0.5` | 精修扫描帧间隔（秒） |
 | `--roi` | `0.30,0.66,0.70,0.75` | OCR 裁剪比例 `x1,y1,x2,y2` |
 | `--ocr-width` | `768` | OCR ROI 降采样宽度；`0` 禁用 |
 | `--ocr-provider` | `auto` | 推理模式：`auto`、`cpu`、`directml`、`directml-only`；大小写不敏感，`dml` 为 `directml` 别名 |
 | `--ocr-device-id` | `0` | 非负推理设备序号（0–2147483647），用于 DirectML |
-| `--no-brightness-gate` | 关 | 禁用粗扫描前的 OpenCV 亮色描边文字门控 |
-| `--brightness-gate-mode` | `light` | 粗扫描前的门控严格度：`light` 仅跳过近乎全黑的帧，`full` 额外检查亮色描边字形和横向文字结构，`none` 完全不过滤 |
+| `--no-brightness-gate` | 关 | 禁用粗扫描前的 Rust 亮色描边文字门控 |
+| `--brightness-gate-mode` / `--gate-mode` | `light` | 粗扫描前的门控严格度：`light` 仅跳过近乎全黑的帧，`full` 额外检查亮色描边字形和横向文字结构，`none` 完全不过滤 |
+
+### 退出码
+
+| 退出码 | 含义 |
+| --- | --- |
+| `0` | 成功：运行完成且至少保留 1 个事件，或输出了 `--help` / `--version` |
+| `1` | 运行时错误：初始化、输入输出、FFmpeg、OCR 或取消等错误（向 stderr 输出 `ERROR ...`） |
+| `2` | 命令行参数解析错误（非法参数或参数冲突，在生成 `summary.json` 前退出），或运行正常完成但保留事件数为 `0`（仍会写入 `summary.json`） |
 
 ### 性能、阶段进度与验证
 
