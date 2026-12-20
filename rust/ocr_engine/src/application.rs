@@ -1,5 +1,34 @@
 //! Full application lifecycle. A source probe is never represented as a completed scan.
 use crate::{config::Config, output_files::OutputPaths, source_files};
+use std::collections::{BTreeMap, HashMap};
+
+/// Partition uncached scan candidates so identical content/config cache keys
+/// within the same batch are scanned once and reused by subsequent sources.
+#[derive(Debug, PartialEq, Eq)]
+pub struct BatchScanPlan {
+    pub primary_indices: Vec<usize>,
+    pub followers_by_primary: BTreeMap<usize, Vec<usize>>,
+}
+
+pub fn plan_batch_scan_queue(entries: &[(usize, Option<&str>)]) -> BatchScanPlan {
+    let mut primary_indices = Vec::new();
+    let mut followers_by_primary = BTreeMap::<usize, Vec<usize>>::new();
+    let mut first_by_key = HashMap::<&str, usize>::new();
+    for &(index, key) in entries {
+        if let Some(k) = key {
+            if let Some(&primary) = first_by_key.get(k) {
+                followers_by_primary.entry(primary).or_default().push(index);
+                continue;
+            }
+            first_by_key.insert(k, index);
+        }
+        primary_indices.push(index);
+    }
+    BatchScanPlan {
+        primary_indices,
+        followers_by_primary,
+    }
+}
 #[cfg(not(feature = "onnx"))]
 pub fn run(c: Config) -> Result<u8, String> {
     let inputs = source_files::select(&c)?;
@@ -305,6 +334,7 @@ mod production {
         source: Source,
         config: scanner::OcrConfig,
         candidates: Vec<f64>,
+        cache_key: Option<String>,
     }
     struct WorkerScanOutput {
         result: ScanResult,
@@ -620,7 +650,7 @@ mod production {
         let mut cached_sources = vec![false; total];
         let mut source_scan_configs = Vec::new();
         let mut results: Vec<Option<ScanResult>> = vec![None; total];
-        let mut queue = Vec::new();
+        let mut pending_jobs = Vec::new();
         let mut cache_status = BTreeMap::new();
         let (mut cache_hits, mut cache_misses, mut cache_write_failures) = (0usize, 0usize, 0usize);
         let (mut cache_read_seconds, mut cache_write_seconds) = (0.0, 0.0);
@@ -642,14 +672,72 @@ mod production {
                 .cloned()
                 .unwrap_or_default();
             times.sort_by(f64::total_cmp);
-            queue.push((
+            pending_jobs.push((
                 index,
                 ScanJob {
                     source: source.clone(),
                     config,
                     candidates: times,
+                    cache_key: None,
                 },
             ));
+        }
+        // Compute cache keys in parallel across up to `jobs` workers when cache is enabled
+        // so identical content/config sources in the same batch are only scanned once.
+        if cache_dir.is_some() && !pending_jobs.is_empty() {
+            let hash_workers = jobs.min(pending_jobs.len()).max(1);
+            let next_hash = AtomicUsize::new(0);
+            let mut computed_keys: Vec<Option<Result<String, String>>> =
+                vec![None; pending_jobs.len()];
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::scope(|scope| {
+                for _ in 0..hash_workers {
+                    let (tx, pending_jobs, next_hash, identity) =
+                        (tx.clone(), &pending_jobs, &next_hash, &settings.identity);
+                    scope.spawn(move || loop {
+                        if crate::cancellation::is_cancelled() {
+                            break;
+                        }
+                        let slot = next_hash.fetch_add(1, Ordering::Relaxed);
+                        let Some((_, job)) = pending_jobs.get(slot) else {
+                            break;
+                        };
+                        let key = persistent_cache::cache_key(
+                            &job.source.path,
+                            &json!({"config": &job.config, "candidate_times": &job.candidates}),
+                            identity,
+                        )
+                        .map_err(|e| e.to_string());
+                        if tx.send((slot, key)).is_err() {
+                            break;
+                        }
+                    });
+                }
+                drop(tx);
+                for (slot, key) in rx {
+                    computed_keys[slot] = Some(key);
+                }
+            });
+            crate::cancellation::check()?;
+            for (slot, key_result) in computed_keys.into_iter().enumerate() {
+                if let Some(res) = key_result {
+                    pending_jobs[slot].1.cache_key = Some(res?);
+                }
+            }
+        }
+        let key_entries: Vec<(usize, Option<&str>)> = pending_jobs
+            .iter()
+            .map(|(index, job)| (*index, job.cache_key.as_deref()))
+            .collect();
+        let batch_plan = plan_batch_scan_queue(&key_entries);
+        let primary_set: std::collections::HashSet<usize> =
+            batch_plan.primary_indices.iter().copied().collect();
+        let mut shared_key_followers = batch_plan.followers_by_primary;
+        let mut queue = Vec::with_capacity(batch_plan.primary_indices.len());
+        for (index, job) in pending_jobs {
+            if primary_set.contains(&index) {
+                queue.push((index, job));
+            }
         }
         // No unbounded future queue or shared mutable OCR session. At most min(jobs,
         // source_count) workers each own one reusable session per OCR language.
@@ -665,82 +753,77 @@ mod production {
             HashMap::<&'static str, _>::new,
             |engines, index, job| {
                 let mut read_seconds = 0.0;
-                let cache_key = if let Some(dir) = &cache_dir {
-                    let key = persistent_cache::cache_key(
-                        &job.source.path,
-                        &json!({"config": &job.config, "candidate_times": &job.candidates}),
-                        &settings.identity,
-                    )
-                    .map_err(|e| e.to_string())?;
-                    let read_started = Instant::now();
-                    let cached = persistent_cache::read::<CachedScan>(dir, &key);
-                    read_seconds = read_started.elapsed().as_secs_f64();
-                    if let Some(mut cached) = cached {
-                        if let Some(provider) = &mut cached.provider {
-                            if let Some(object) = provider.as_object_mut() {
-                                object.remove("source");
+                let cache_key =
+                    if let (Some(dir), Some(key)) = (&cache_dir, job.cache_key.as_deref()) {
+                        let read_started = Instant::now();
+                        let cached = persistent_cache::read::<CachedScan>(dir, key);
+                        read_seconds = read_started.elapsed().as_secs_f64();
+                        if let Some(mut cached) = cached {
+                            if let Some(provider) = &mut cached.provider {
+                                if let Some(object) = provider.as_object_mut() {
+                                    object.remove("source");
+                                }
+                                provider["source_index"] = json!(index + 1);
+                                provider["provider_mode"] = json!(mode.code());
+                                if let Some(reason) = provider["fallback_reason"].as_str() {
+                                    provider["fallback_reason"] =
+                                        json!(crate::provider_diagnostics::redact(
+                                            reason,
+                                            &settings.model_dir
+                                        ));
+                                }
+                                provider["cache_hit"] = json!(true);
                             }
-                            provider["source_index"] = json!(index + 1);
-                            provider["provider_mode"] = json!(mode.code());
-                            if let Some(reason) = provider["fallback_reason"].as_str() {
-                                provider["fallback_reason"] =
-                                    json!(crate::provider_diagnostics::redact(
-                                        reason,
-                                        &settings.model_dir
-                                    ));
-                            }
-                            provider["cache_hit"] = json!(true);
+                            let detections = cached.detections;
+                            let probe = Instant::now();
+                            let duration = if let Some(d) = detections.first() {
+                                Ok(d.duration_sec)
+                            } else {
+                                tools.duration_sec(&job.source.path)
+                            };
+                            let probe_seconds = if detections.is_empty() {
+                                probe.elapsed().as_secs_f64()
+                            } else {
+                                0.0
+                            };
+                            let result = match duration {
+                                Ok(duration) => ScanResult {
+                                    provider: cached.provider,
+                                    duration,
+                                    source_seconds: 0.0,
+                                    probe_seconds,
+                                    detections: Some(detections),
+                                    error: None,
+                                    ..ScanResult::default()
+                                },
+                                Err(e) if is_unreadable(&e) => ScanResult {
+                                    provider: cached.provider,
+                                    duration: 0.0,
+                                    source_seconds: 0.0,
+                                    probe_seconds,
+                                    detections: None,
+                                    error: Some(format!(
+                                        "ffprobe duration probe failed for {}: {e}",
+                                        job.source.path.display()
+                                    )),
+                                    ..ScanResult::default()
+                                },
+                                Err(e) => return Err(e.to_string()),
+                            };
+                            let codec_name = tools.source_codec(&job.source.path);
+                            return Ok(WorkerScanOutput {
+                                result,
+                                codec_name,
+                                cache_hit: true,
+                                cache_read_seconds: read_seconds,
+                                cache_write_seconds: 0.0,
+                                cache_write_failed: false,
+                            });
                         }
-                        let detections = cached.detections;
-                        let probe = Instant::now();
-                        let duration = if let Some(d) = detections.first() {
-                            Ok(d.duration_sec)
-                        } else {
-                            tools.duration_sec(&job.source.path)
-                        };
-                        let probe_seconds = if detections.is_empty() {
-                            probe.elapsed().as_secs_f64()
-                        } else {
-                            0.0
-                        };
-                        let result = match duration {
-                            Ok(duration) => ScanResult {
-                                provider: cached.provider,
-                                duration,
-                                source_seconds: 0.0,
-                                probe_seconds,
-                                detections: Some(detections),
-                                error: None,
-                                ..ScanResult::default()
-                            },
-                            Err(e) if is_unreadable(&e) => ScanResult {
-                                provider: cached.provider,
-                                duration: 0.0,
-                                source_seconds: 0.0,
-                                probe_seconds,
-                                detections: None,
-                                error: Some(format!(
-                                    "ffprobe duration probe failed for {}: {e}",
-                                    job.source.path.display()
-                                )),
-                                ..ScanResult::default()
-                            },
-                            Err(e) => return Err(e.to_string()),
-                        };
-                        let codec_name = tools.source_codec(&job.source.path);
-                        return Ok(WorkerScanOutput {
-                            result,
-                            codec_name,
-                            cache_hit: true,
-                            cache_read_seconds: read_seconds,
-                            cache_write_seconds: 0.0,
-                            cache_write_failed: false,
-                        });
-                    }
-                    Some(key)
-                } else {
-                    None
-                };
+                        Some(key)
+                    } else {
+                        None
+                    };
 
                 let source_started = Instant::now();
                 let mut provider = None;
@@ -837,9 +920,11 @@ mod production {
                     .into_owned();
                 match outcome {
                     ScanWorkerOutcome::Ok(output) => {
-                        *codec_counts
-                            .entry(output.codec_name.unwrap_or_else(|| "unknown".into()))
-                            .or_default() += 1;
+                        let codec_label = output
+                            .codec_name
+                            .clone()
+                            .unwrap_or_else(|| "unknown".into());
+                        *codec_counts.entry(codec_label.clone()).or_default() += 1;
                         cache_read_seconds += output.cache_read_seconds;
                         cache_write_seconds += output.cache_write_seconds;
                         if output.cache_write_failed {
@@ -857,6 +942,32 @@ mod production {
                                 cache_status.insert(name, "disabled".to_string());
                             }
                             ocr_scanned_count += 1;
+                        }
+                        if let Some(followers) = shared_key_followers.remove(&index) {
+                            for follower_index in followers {
+                                let follower_name = inputs.sources[follower_index]
+                                    .path
+                                    .file_name()
+                                    .unwrap()
+                                    .to_string_lossy()
+                                    .into_owned();
+                                *codec_counts.entry(codec_label.clone()).or_default() += 1;
+                                cache_status.insert(follower_name, "hit".to_string());
+                                cache_hits += 1;
+                                cached_sources[follower_index] = true;
+                                let mut follower_result = output.result.clone();
+                                follower_result.source_seconds = 0.0;
+                                follower_result.probe_seconds = 0.0;
+                                follower_result.current_stats = None;
+                                follower_result.current_work = None;
+                                if let Some(provider) = &mut follower_result.provider {
+                                    provider["source_index"] = json!(follower_index + 1);
+                                    provider["cache_hit"] = json!(true);
+                                }
+                                results[follower_index] = Some(follower_result);
+                                completed += 1;
+                                progress(completed, total, jobs);
+                            }
                         }
                         results[index] = Some(output.result);
                     }
@@ -879,6 +990,17 @@ mod production {
                                 "error": error,
                             }),
                         ));
+                        if let Some(followers) = shared_key_followers.remove(&index) {
+                            for follower_index in followers {
+                                results[follower_index] = Some(ScanResult {
+                                    detections: None,
+                                    error: Some(error.clone()),
+                                    ..Default::default()
+                                });
+                                completed += 1;
+                                progress(completed, total, jobs);
+                            }
+                        }
                         results[index] = Some(ScanResult {
                             detections: None,
                             error: Some(error),
@@ -1415,7 +1537,7 @@ mod production {
             "telemetry":{"current":telemetry_current,"cached_historical":telemetry_historical,"current_basis":"completed_scan_report","cached_historical_basis":"maximum_detection_snapshot_through_last_accepted_event_not_completed_scan"},
             "trim_tasks":trim_tasks,
             "dedupe_work":dedupe_work,
-            "counts":{"sources":total,"candidates":records.iter().filter(|r|!r["EventSec"].is_empty()).count(),"outputs":clips.len()},
+            "counts":{"sources":total,"duplicate_inputs_removed":inputs.duplicate_inputs_removed,"candidates":records.iter().filter(|r|!r["EventSec"].is_empty()).count(),"outputs":clips.len()},
             "runtime":{"ocr_worker_capacity":jobs.min(total),"ocr_workers_active":active_ocr_workers,"trim_workers":trim_workers,"trim_jobs_requested":c.trim_jobs,"trim_encoder":trim_encoder.diagnostics(),"trim_validation":"ffprobe_duration_strict","ocr_provider_mode":c.ocr_provider.code(),"ocr_threads_per_worker":settings.threads,"source_codec_counts":codec_counts,"ffmpeg_version":ffmpeg_version,"scan_mode":format!("{:?}",c.scan_mode).to_lowercase(),"full_scan":full_scan,"candidate_input_present":candidates_path.is_some(),"brightness_gate_mode":c.effective_brightness_gate_mode().code(),"validation":"strict","dry_run":c.dry_run,"source_scan_configs":source_scan_configs},
             "cache":{"enabled":cache_dir.is_some(),"directory":cache_dir.as_ref().map(|p|p.display().to_string()).unwrap_or_default(),"hits":cache_hits,"misses":cache_misses,"write_failures":cache_write_failures,"hit_rate":if cache_hits+cache_misses==0{0.0}else{reports::round3(cache_hits as f64/(cache_hits+cache_misses)as f64)}},
             "candidate_csv":candidate_output,"termination_reasons":termination,"ocr_providers":providers,
@@ -1424,8 +1546,8 @@ mod production {
             "scan_panic_count":panicked_sources.len(),
             "scan_panics":panicked_sources
         });
-        let summary = json!({"source_count":total,"included_count":included,"skipped_count":skipped,"unreadable_count":unreadable,"scan_panic_count":panicked_sources.len(),"scan_panics":panicked_sources,"dry_run":c.dry_run,"detector":"ocr","game_lang":c.game_lang.code(),"detected_game_langs":source_files::language_counts(&inputs),"min_event_sec":c.min_event_sec.max(0.0),"molotov_elim_before":c.molotov_elim_before.max(0.0),"ocr_unavailable_reason":"","output_dir":paths.directory,"merge":c.merge_enabled(inputs.single_file),"split_merge_by_target":c.split_targets(),"merge_outputs":merge_outputs,"merge_output":merge_outputs.first().and_then(|m|m.get("path")).cloned().unwrap_or(json!("")),"scan_mode":format!("{:?}",c.scan_mode).to_lowercase(),"full_scan":full_scan,"candidate_csv":candidates_path.as_ref().map(|p|p.display().to_string()).unwrap_or_default(),"candidate_csv_requested":c.candidate_csv.as_ref().map(|p|p.display().to_string()).unwrap_or_default(),"candidate_csv_used":candidates_path.as_ref().map(|p|p.display().to_string()).unwrap_or_default(),"candidate_events_csv":candidate_output,"profile":profile_path,"run_id":run_id,"cache_enabled":cache_dir.is_some(),"cache_hits":cache_hits,"cache_misses":cache_misses,"cache_write_failures":cache_write_failures,"concat_list":merge_outputs.first().and_then(|m|m.get("concat_list")).cloned().unwrap_or(json!("")),"originals_dir":originals_dir,"originals_moved":originals_moved,"originals_failed":originals_failed,"csv":csv_path,"merge_duration_sec":reports::round3(merge_duration),"merge_size_mb":(merge_size*10.0).round_ties_even()/10.0,"methods":reports::counts(&records,"Method"),"detectors":reports::counts(&records,"Detector"),"encoders":encoders,"profile_total_sec":0.0});
-        let mut summary = summary;
+        let mut summary = json!({"source_count":total,"included_count":included,"skipped_count":skipped,"unreadable_count":unreadable,"scan_panic_count":panicked_sources.len(),"scan_panics":panicked_sources,"dry_run":c.dry_run,"detector":"ocr","game_lang":c.game_lang.code(),"detected_game_langs":source_files::language_counts(&inputs),"min_event_sec":c.min_event_sec.max(0.0),"molotov_elim_before":c.molotov_elim_before.max(0.0),"ocr_unavailable_reason":"","output_dir":paths.directory,"merge":c.merge_enabled(inputs.single_file),"split_merge_by_target":c.split_targets(),"merge_outputs":merge_outputs,"merge_output":merge_outputs.first().and_then(|m|m.get("path")).cloned().unwrap_or(json!("")),"scan_mode":format!("{:?}",c.scan_mode).to_lowercase(),"full_scan":full_scan,"candidate_csv":candidates_path.as_ref().map(|p|p.display().to_string()).unwrap_or_default(),"candidate_csv_requested":c.candidate_csv.as_ref().map(|p|p.display().to_string()).unwrap_or_default(),"candidate_csv_used":candidates_path.as_ref().map(|p|p.display().to_string()).unwrap_or_default(),"candidate_events_csv":candidate_output,"profile":profile_path,"run_id":run_id,"cache_enabled":cache_dir.is_some(),"cache_hits":cache_hits,"cache_misses":cache_misses,"cache_write_failures":cache_write_failures,"concat_list":merge_outputs.first().and_then(|m|m.get("concat_list")).cloned().unwrap_or(json!("")),"originals_dir":originals_dir,"originals_moved":originals_moved,"originals_failed":originals_failed,"csv":csv_path,"merge_duration_sec":reports::round3(merge_duration),"merge_size_mb":(merge_size*10.0).round_ties_even()/10.0,"methods":reports::counts(&records,"Method"),"detectors":reports::counts(&records,"Detector"),"encoders":encoders,"profile_total_sec":0.0});
+        summary["duplicate_inputs_removed"] = json!(inputs.duplicate_inputs_removed);
         summary["ocr_providers"] = json!(providers);
         // Freeze once, after report preparation and CSV writes. Final timing
         // JSON serialization, writes and stdout emission are excluded by contract.

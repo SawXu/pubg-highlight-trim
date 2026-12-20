@@ -353,3 +353,95 @@ fn overwrite_prepare_renames_existing_directory_to_unique_backup() {
     );
     assert_eq!(fs::read(&pre_existing_old).unwrap(), b"original fixture");
 }
+#[test]
+fn duplicate_explicit_inputs_are_deduplicated_by_canonical_path() {
+    let t = Temp::new();
+    let a = t.file("sub/a 2025.01.01 - 10.00.00.单次淘汰.DVR.mp4");
+    let b = t.file("sub/b 2025.01.02 - 10.00.00.单次淘汰.DVR.mp4");
+    let a_relative_alias =
+        t.0.join("sub")
+            .join(".")
+            .join("..")
+            .join("sub")
+            .join("a 2025.01.01 - 10.00.00.单次淘汰.DVR.mp4");
+    let c = config(&[
+        "--files",
+        a.to_str().unwrap(),
+        b.to_str().unwrap(),
+        a.to_str().unwrap(),
+        a_relative_alias.to_str().unwrap(),
+    ]);
+    let inputs = select(&c).unwrap();
+    assert_eq!(inputs.sources.len(), 2);
+    assert_eq!(inputs.duplicate_inputs_removed, 2);
+    assert!(!inputs.single_file);
+    assert!(inputs.sources[0]
+        .path
+        .ends_with("a 2025.01.01 - 10.00.00.单次淘汰.DVR.mp4"));
+    assert!(inputs.sources[1]
+        .path
+        .ends_with("b 2025.01.02 - 10.00.00.单次淘汰.DVR.mp4"));
+
+    // Single file passed twice collapses to single_file=true with 1 duplicate removed.
+    let c_single = config(&[
+        "--files",
+        a.to_str().unwrap(),
+        a_relative_alias.to_str().unwrap(),
+    ]);
+    let single = select(&c_single).unwrap();
+    assert_eq!(single.sources.len(), 1);
+    assert_eq!(single.duplicate_inputs_removed, 1);
+    assert!(single.single_file);
+}
+#[test]
+fn invalid_timestamp_filename_warns_and_sorts_after_valid_timestamps() {
+    let t = Temp::new();
+    let invalid = t.file("a 2024.13.01 - 00.00.00.单次淘汰.DVR.mp4");
+    let valid_late = t.file("b 2025.01.02 - 10.00.00.单次淘汰.DVR.mp4");
+    let valid_early = t.file("c 2025.01.01 - 10.00.00.单次淘汰.DVR.mp4");
+    let c = config(&[
+        "--files",
+        invalid.to_str().unwrap(),
+        valid_late.to_str().unwrap(),
+        valid_early.to_str().unwrap(),
+    ]);
+    let inputs = select(&c).unwrap();
+    let names: Vec<String> = inputs
+        .sources
+        .iter()
+        .map(|s| s.path.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            "c 2025.01.01 - 10.00.00.单次淘汰.DVR.mp4",
+            "b 2025.01.02 - 10.00.00.单次淘汰.DVR.mp4",
+            "a 2024.13.01 - 00.00.00.单次淘汰.DVR.mp4",
+        ]
+    );
+}
+#[test]
+fn same_batch_identical_content_cache_key_is_scanned_once() {
+    let t = Temp::new();
+    let copy1 = t.file("copy1.mp4");
+    let copy2 = t.file("copy2.mp4");
+    let other = t.0.join("other.mp4");
+    fs::write(&other, b"different video bytes").unwrap();
+
+    let params = serde_json::json!({"mode": "fast"});
+    let k1 = pubg_ocr_engine::persistent_cache::cache_key(&copy1, &params, "id").unwrap();
+    let k2 = pubg_ocr_engine::persistent_cache::cache_key(&copy2, &params, "id").unwrap();
+    let k3 = pubg_ocr_engine::persistent_cache::cache_key(&other, &params, "id").unwrap();
+    assert_eq!(k1, k2);
+    assert_ne!(k1, k3);
+
+    let plan = pubg_ocr_engine::application::plan_batch_scan_queue(&[
+        (0, Some(k1.as_str())),
+        (1, Some(k3.as_str())),
+        (2, Some(k2.as_str())),
+        (3, None),
+    ]);
+    assert_eq!(plan.primary_indices, vec![0, 1, 3]);
+    assert_eq!(plan.followers_by_primary.get(&0), Some(&vec![2]));
+    assert!(!plan.followers_by_primary.contains_key(&1));
+}
