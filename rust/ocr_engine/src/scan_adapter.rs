@@ -10,7 +10,7 @@ pub fn source_config(
     source: &Source,
     candidate_csv: Option<&std::path::Path>,
 ) -> OcrConfig {
-    let gate = c.brightness_gate_mode.unwrap_or(GateMode::Light);
+    let gate = c.effective_brightness_gate_mode();
     OcrConfig {
         target: c.target.code().into(),
         language: source.language.code().into(),
@@ -32,13 +32,8 @@ pub fn source_config(
             },
         roi: c.roi,
         ocr_width: c.ocr_width.max(0) as u32,
-        brightness_gate: !source.match_end && !c.no_brightness_gate && gate != GateMode::None,
-        brightness_gate_mode: match gate {
-            GateMode::Full => "full",
-            GateMode::Light => "light",
-            GateMode::None => "none",
-        }
-        .into(),
+        brightness_gate: !source.match_end && gate != GateMode::None,
+        brightness_gate_mode: gate.code().into(),
         sampling_mode: match c.effective_sampling() {
             SamplingMode::Fixed => "fixed",
             SamplingMode::Adaptive => "adaptive",
