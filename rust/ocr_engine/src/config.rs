@@ -327,7 +327,12 @@ pub struct Config {
     #[arg(long, value_name = "X1,Y1,X2,Y2", default_value = "0.30,0.66,0.70,0.75", value_parser = roi, help_heading = "OCR")]
     pub roi: [f64; 4],
     /// Target width in pixels when resizing the cropped ROI before OCR.
-    #[arg(long, default_value = "768", allow_hyphen_values = true, help_heading = "OCR")]
+    #[arg(
+        long,
+        default_value = "768",
+        allow_hyphen_values = true,
+        help_heading = "OCR"
+    )]
     pub ocr_width: i32,
     /// OCR inference mode (auto tries DirectML, falling back to CPU).
     #[arg(long, env = "PUBG_OCR_PROVIDER", default_value = "auto", value_parser = ocr_provider, help_heading = "OCR")]
@@ -412,10 +417,7 @@ mod tests {
             if id == "help" || id == "version" {
                 continue;
             }
-            let help = arg
-                .get_help()
-                .map(|h| h.to_string())
-                .unwrap_or_default();
+            let help = arg.get_help().map(|h| h.to_string()).unwrap_or_default();
             assert!(
                 !help.trim().is_empty(),
                 "CLI argument `{id}` is missing help text"
@@ -429,6 +431,9 @@ mod tests {
             }
             checked += 1;
         }
-        assert!(checked >= 53, "expected at least 53 CLI arguments, found {checked}");
+        assert!(
+            checked >= 53,
+            "expected at least 53 CLI arguments, found {checked}"
+        );
     }
 }
