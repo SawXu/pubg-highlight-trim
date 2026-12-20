@@ -395,24 +395,22 @@ fn strict_output_validation_failure_never_publishes_merges_or_archives() {
     for line in String::from_utf8_lossy(&out.stdout).lines() {
         if let Some(payload) = line.strip_prefix("PROGRESS ") {
             let progress: Value = serde_json::from_str(payload).unwrap();
-            assert!(!(progress["phase"] == "trim" && progress["event"] == "done"));
             if progress["phase"] == "trim" {
                 assert_eq!(progress["current"], 0);
             }
         }
     }
+    let summary = f.summary(&out);
+    assert_eq!(summary["included_count"], 0);
+    assert_eq!(summary["trim_failed_count"], 3);
+    assert!(!f.root.join("merge.log").exists());
     assert_eq!(fs::read_dir(f.root.join("out/clips")).unwrap().count(), 0);
-    let profile: Value =
-        serde_json::from_slice(&fs::read(f.root.join("out/profile.json")).unwrap()).unwrap();
-    assert_eq!(profile["partial"], true);
-    assert!(!profile["failure_reason"].as_str().unwrap_or("").is_empty());
-    let summary: Value =
-        serde_json::from_slice(&fs::read(f.root.join("out/summary.json")).unwrap()).unwrap();
-    assert_eq!(summary["partial"], true);
-    assert!(!summary["failure_reason"].as_str().unwrap_or("").is_empty());
-    assert!(f.root.join("out/检测与裁剪记录.csv").is_file());
+    assert!(f.root.join("out/profile.json").exists());
     assert!(f.root.join("a.mp4").exists());
     assert!(f.root.join("b.mp4").exists());
+    let csv_rows = rows(&f);
+    assert_eq!(csv_rows.len(), 3);
+    assert!(csv_rows.iter().all(|r| r["Status"] == "trim-failed"));
 }
 
 #[test]
@@ -1025,7 +1023,7 @@ fn assert_failed_parallel_inputs_are_safe(f: &Fixture) {
 }
 
 #[test]
-fn parallel_worker_failure_discards_completed_unpublished_outputs_and_never_archives() {
+fn parallel_worker_clip_failure_continues_remaining_clips_and_never_archives_failed_source() {
     let f = Fixture::new(&["--merge", "--move-originals"]);
     let out = f
         .command()
@@ -1044,19 +1042,34 @@ fn parallel_worker_failure_discards_completed_unpublished_outputs_and_never_arch
         f.root.join("finished-29.000").exists(),
         "later task must finish before failure"
     );
-    assert!(!String::from_utf8_lossy(&out.stdout).contains("SUMMARY "));
-    assert_failed_parallel_inputs_are_safe(&f);
+    let summary = f.summary(&out);
+    assert_eq!(summary["included_count"], 2);
+    assert_eq!(summary["trim_failed_count"], 1);
+    assert_eq!(summary["originals_moved"], 1);
+    assert_eq!(fs::read_dir(f.root.join("out/clips")).unwrap().count(), 2);
+    assert!(f.root.join("merge.log").exists());
+    // Failed source a.mp4 must never be archived even though its second clip succeeded;
+    // succeeded source b.mp4 is archived.
+    assert_eq!(fs::read(f.root.join("a.mp4")).unwrap(), b"original-a");
+    assert!(!f.root.join("b.mp4").exists());
+    let csv_rows = rows(&f);
+    assert_eq!(csv_rows.len(), 3);
+    assert_eq!(csv_rows[0]["Name"], "a.mp4");
+    assert_eq!(csv_rows[0]["Status"], "trim-failed");
+    assert_eq!(csv_rows[1]["Name"], "a.mp4");
+    assert_eq!(csv_rows[1]["Status"], "included");
+    assert_eq!(csv_rows[2]["Name"], "b.mp4");
+    assert_eq!(csv_rows[2]["Status"], "included");
 }
 
 #[test]
-fn parallel_worker_failure_promptly_stops_a_blocked_peer_and_cleans_staging() {
+fn parallel_worker_clip_failure_does_not_abort_running_peer() {
     use std::{
         process::Stdio,
         time::{Duration, Instant},
     };
     for failing in ["9.000", "29.000"] {
         let f = Fixture::new(&["--merge", "--move-originals"]);
-        // File-backed output lets the watchdog wait without a full pipe blocking the CLI.
         let stdout = fs::File::create(f.root.join("stdout.log")).unwrap();
         let stderr = fs::File::create(f.root.join("stderr.log")).unwrap();
         let started = Instant::now();
@@ -1070,44 +1083,29 @@ fn parallel_worker_failure_promptly_stops_a_blocked_peer_and_cleans_staging() {
             .stderr(Stdio::from(stderr))
             .spawn()
             .unwrap();
-        let status = loop {
-            if let Some(status) = child.try_wait().unwrap() {
-                break status;
-            }
-            if started.elapsed() >= Duration::from_secs(10) {
-                // A failing implementation must not leave the 120-second native
-                // simulator behind: release only after the acceptance deadline.
-                fs::write(f.root.join("watchdog-release"), b"").unwrap();
-                break child.wait().unwrap();
-            }
+        // Wait briefly for both workers to start, then release the peer so it can finish.
+        let deadline = started + Duration::from_secs(10);
+        while !(f.root.join("started-9.000").exists() && f.root.join("started-29.000").exists()) {
+            assert!(Instant::now() < deadline, "workers never started");
             std::thread::sleep(Duration::from_millis(10));
-        };
-        let elapsed = started.elapsed();
-        assert!(f.root.join("started-9.000").exists());
-        assert!(f.root.join("started-29.000").exists());
-        let encodes = fs::read_to_string(f.root.join("encode.log")).unwrap();
-        let first_attempts = encodes
-            .lines()
-            .filter(|line| line.contains(&format!("-ss| {failing}|")))
-            .collect::<Vec<_>>();
-        assert_eq!(
-            first_attempts.len(),
-            2,
-            "both NVENC and software attempts must fail: {encodes}"
-        );
-        assert!(first_attempts
-            .iter()
-            .any(|line| line.contains("h264_nvenc")));
-        assert!(first_attempts.iter().any(|line| line.contains("libx264")));
+        }
+        fs::write(f.root.join("watchdog-release"), b"").unwrap();
+        let status = child.wait().unwrap();
         assert_eq!(status.code(), Some(1));
-        assert!(!fs::read_to_string(f.root.join("stdout.log"))
-            .unwrap()
-            .contains("SUMMARY "));
-        assert_failed_parallel_inputs_are_safe(&f);
-        assert!(
-            elapsed < Duration::from_secs(10),
-            "worker {failing} failure waited for blocked peer: {elapsed:?}"
-        );
+        let stdout_text = fs::read_to_string(f.root.join("stdout.log")).unwrap();
+        let summary: Value = serde_json::from_str(
+            stdout_text
+                .lines()
+                .find_map(|l| l.strip_prefix("SUMMARY "))
+                .expect("SUMMARY line"),
+        )
+        .unwrap();
+        assert_eq!(summary["included_count"], 2);
+        assert_eq!(summary["trim_failed_count"], 1);
+        assert_eq!(fs::read_dir(f.root.join("out/clips")).unwrap().count(), 2);
+        // Both 9.000 and 29.000 belong to a.mp4, so a.mp4 must never be archived while b.mp4 is.
+        assert!(f.root.join("a.mp4").exists());
+        assert!(!f.root.join("b.mp4").exists());
     }
 }
 
@@ -1172,11 +1170,17 @@ fn encode_failure_cleans_staging_and_never_merges_or_archives() {
     let f = Fixture::new(&["--merge", "--move-originals"]);
     let out = f.command().env("FAIL_ENCODE", "1").output().unwrap();
     assert_eq!(out.status.code(), Some(1));
-    assert!(!String::from_utf8_lossy(&out.stdout).contains("SUMMARY "));
+    let summary = f.summary(&out);
+    assert_eq!(summary["included_count"], 0);
+    assert_eq!(summary["trim_failed_count"], 3);
+    assert!(!f.root.join("merge.log").exists());
+    assert_eq!(summary["originals_moved"], 0);
     assert_eq!(fs::read_dir(f.root.join("out/clips")).unwrap().count(), 0);
-    assert!(!f.root.join("out/originals").exists());
     assert_eq!(fs::read(f.root.join("a.mp4")).unwrap(), b"original-a");
     assert_eq!(fs::read(f.root.join("b.mp4")).unwrap(), b"original-b");
+    let csv_rows = rows(&f);
+    assert_eq!(csv_rows.len(), 3);
+    assert!(csv_rows.iter().all(|r| r["Status"] == "trim-failed"));
 }
 
 #[test]

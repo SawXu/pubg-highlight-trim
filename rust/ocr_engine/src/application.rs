@@ -248,11 +248,28 @@ mod production {
         probe_seconds: f64,
         started: Instant,
     }
+    enum TrimWorkerError {
+        ClipFailed(String),
+        Fatal(String),
+    }
+    fn classify_media_error(e: MediaError) -> TrimWorkerError {
+        match e {
+            MediaError::Cancelled | MediaError::RuntimeUnavailable(_) | MediaError::Io(_) => {
+                TrimWorkerError::Fatal(e.to_string())
+            }
+            MediaError::CommandFailed(_)
+            | MediaError::VideoUnreadable(_)
+            | MediaError::InvalidInput(_)
+            | MediaError::Timeout(_) => TrimWorkerError::ClipFailed(e.to_string()),
+        }
+    }
     // Only this bounded window owns running processes or staged outputs. On
-    // error/cancellation join every worker before their staging guards are dropped.
+    // fatal error/cancellation join every worker before their staging guards are dropped.
     struct TrimQueue<I: Iterator<Item = (PathBuf, PathBuf, f64, f64)>> {
         jobs: I,
-        pending: std::collections::VecDeque<std::thread::JoinHandle<Result<EncodedTrim, String>>>,
+        pending: std::collections::VecDeque<
+            std::thread::JoinHandle<Result<EncodedTrim, TrimWorkerError>>,
+        >,
         encoder: crate::media::TrimEncoder,
         tools: FfmpegTools,
         inputs: std::sync::Arc<Vec<PathBuf>>,
@@ -271,23 +288,23 @@ mod production {
             let stop = self.stop.clone();
             let failure = self.failure.clone();
             self.pending.push_back(std::thread::spawn(move || {
-                let result: Result<EncodedTrim, String> =
+                let result: Result<EncodedTrim, TrimWorkerError> =
                     crate::media::with_task_stop(stop.clone(), || {
-                        crate::cancellation::check()?;
+                        crate::cancellation::check().map_err(TrimWorkerError::Fatal)?;
                         let started = Instant::now();
                         let staged =
                             crate::media_output::MediaOutput::reserve(&output, false, &inputs)
-                                .map_err(|e| e.to_string())?;
+                                .map_err(|e| TrimWorkerError::Fatal(e.to_string()))?;
                         let encode_started = Instant::now();
                         let encoder = encoder
                             .trim_clip(&source, staged.temporary(), start, length)
-                            .map_err(|e| e.to_string())?
+                            .map_err(classify_media_error)?
                             .to_owned();
                         let encode_seconds = encode_started.elapsed().as_secs_f64();
                         let probe_started = Instant::now();
                         tools
                             .duration_sec(staged.temporary())
-                            .map_err(|e| e.to_string())?;
+                            .map_err(classify_media_error)?;
                         Ok(EncodedTrim {
                             staged,
                             encoder,
@@ -296,7 +313,7 @@ mod production {
                             started,
                         })
                     });
-                if let Err(error) = &result {
+                if let Err(TrimWorkerError::Fatal(error)) = &result {
                     let mut first = failure.lock().unwrap();
                     if first.is_none() {
                         *first = Some(error.clone());
@@ -307,7 +324,7 @@ mod production {
             }));
             Ok(())
         }
-        fn next(&mut self) -> Result<EncodedTrim, String> {
+        fn next(&mut self) -> Result<Result<EncodedTrim, String>, String> {
             let result = self
                 .pending
                 .pop_front()
@@ -317,7 +334,11 @@ mod production {
             if let Some(error) = self.failure.lock().unwrap().as_ref() {
                 return Err(error.clone());
             }
-            result
+            match result {
+                Ok(encoded) => Ok(Ok(encoded)),
+                Err(TrimWorkerError::ClipFailed(error)) => Ok(Err(error)),
+                Err(TrimWorkerError::Fatal(error)) => Err(error),
+            }
         }
     }
     impl<I: Iterator<Item = (PathBuf, PathBuf, f64, f64)>> Drop for TrimQueue<I> {
@@ -1330,6 +1351,7 @@ mod production {
                     records.push(reports::skipped_record(index, &source.path, &d, timing));
                 }
                 let mut produced = false;
+                let mut source_failed = false;
                 for task in &planned[index - 1] {
                     crate::cancellation::check()?;
                     let plan = &task.clip;
@@ -1338,8 +1360,35 @@ mod production {
                     let mut output = String::new();
                     let mut trim_seconds = 0.0;
                     if let Some(path) = &task.output {
-                        debug_assert_eq!(task.sequence, clips.len() + 1);
-                        let encoded = trim_queue.next()?;
+                        let encoded = match trim_queue.next()? {
+                            Ok(encoded) => encoded,
+                            Err(reason) => {
+                                crate::cancellation::check()?;
+                                trim_queue.submit()?;
+                                source_failed = true;
+                                eprintln!(
+                                    "[{index:02}/{total}] TRIM-FAILED {} {:.3}-{:.3} | {name} | {reason}",
+                                    d.target, plan.start_sec, plan.end_sec,
+                                );
+                                let t = Timing {
+                                    probe: result.probe_seconds,
+                                    trim: 0.0,
+                                    total: scan_cost + source_started.elapsed().as_secs_f64(),
+                                };
+                                let mut row = reports::included_record(
+                                    index,
+                                    &source.path,
+                                    d,
+                                    [plan.start_sec, plan.end_sec],
+                                    "",
+                                    "",
+                                    t,
+                                );
+                                row.insert("Status".into(), "trim-failed".into());
+                                records.push(row);
+                                continue;
+                            }
+                        };
                         crate::cancellation::check()?;
                         encoder = encoded.encoder;
                         trim_encoder.record_parallel_codec(&encoder);
@@ -1414,7 +1463,7 @@ mod production {
                         t,
                     ));
                 }
-                if produced {
+                if produced && !source_failed {
                     archived.push(source.path.clone())
                 }
             }
@@ -1516,6 +1565,10 @@ mod production {
         })();
         phases.enter(Phase::Reporting, started.elapsed().as_secs_f64());
         let included = records.iter().filter(|r| r["Status"] == "included").count();
+        let trim_failed = records
+            .iter()
+            .filter(|r| r["Status"] == "trim-failed")
+            .count();
         let skipped = records
             .iter()
             .filter(|r| r["Status"] == "skipped" || r["Status"] == "unreadable")
@@ -1537,7 +1590,7 @@ mod production {
             "telemetry":{"current":telemetry_current,"cached_historical":telemetry_historical,"current_basis":"completed_scan_report","cached_historical_basis":"maximum_detection_snapshot_through_last_accepted_event_not_completed_scan"},
             "trim_tasks":trim_tasks,
             "dedupe_work":dedupe_work,
-            "counts":{"sources":total,"duplicate_inputs_removed":inputs.duplicate_inputs_removed,"candidates":records.iter().filter(|r|!r["EventSec"].is_empty()).count(),"outputs":clips.len()},
+            "counts":{"sources":total,"duplicate_inputs_removed":inputs.duplicate_inputs_removed,"candidates":records.iter().filter(|r|!r["EventSec"].is_empty()).count(),"outputs":clips.len(),"trim_failed":trim_failed},
             "runtime":{"ocr_worker_capacity":jobs.min(total),"ocr_workers_active":active_ocr_workers,"trim_workers":trim_workers,"trim_jobs_requested":c.trim_jobs,"trim_encoder":trim_encoder.diagnostics(),"trim_validation":"ffprobe_duration_strict","ocr_provider_mode":c.ocr_provider.code(),"ocr_threads_per_worker":settings.threads,"source_codec_counts":codec_counts,"ffmpeg_version":ffmpeg_version,"scan_mode":format!("{:?}",c.scan_mode).to_lowercase(),"full_scan":full_scan,"candidate_input_present":candidates_path.is_some(),"brightness_gate_mode":c.effective_brightness_gate_mode().code(),"validation":"strict","dry_run":c.dry_run,"source_scan_configs":source_scan_configs},
             "cache":{"enabled":cache_dir.is_some(),"directory":cache_dir.as_ref().map(|p|p.display().to_string()).unwrap_or_default(),"hits":cache_hits,"misses":cache_misses,"write_failures":cache_write_failures,"hit_rate":if cache_hits+cache_misses==0{0.0}else{reports::round3(cache_hits as f64/(cache_hits+cache_misses)as f64)}},
             "candidate_csv":candidate_output,"termination_reasons":termination,"ocr_providers":providers,
@@ -1548,6 +1601,7 @@ mod production {
         });
         let mut summary = json!({"source_count":total,"included_count":included,"skipped_count":skipped,"unreadable_count":unreadable,"scan_panic_count":panicked_sources.len(),"scan_panics":panicked_sources,"dry_run":c.dry_run,"detector":"ocr","game_lang":c.game_lang.code(),"detected_game_langs":source_files::language_counts(&inputs),"min_event_sec":c.min_event_sec.max(0.0),"molotov_elim_before":c.molotov_elim_before.max(0.0),"ocr_unavailable_reason":"","output_dir":paths.directory,"merge":c.merge_enabled(inputs.single_file),"split_merge_by_target":c.split_targets(),"merge_outputs":merge_outputs,"merge_output":merge_outputs.first().and_then(|m|m.get("path")).cloned().unwrap_or(json!("")),"scan_mode":format!("{:?}",c.scan_mode).to_lowercase(),"full_scan":full_scan,"candidate_csv":candidates_path.as_ref().map(|p|p.display().to_string()).unwrap_or_default(),"candidate_csv_requested":c.candidate_csv.as_ref().map(|p|p.display().to_string()).unwrap_or_default(),"candidate_csv_used":candidates_path.as_ref().map(|p|p.display().to_string()).unwrap_or_default(),"candidate_events_csv":candidate_output,"profile":profile_path,"run_id":run_id,"cache_enabled":cache_dir.is_some(),"cache_hits":cache_hits,"cache_misses":cache_misses,"cache_write_failures":cache_write_failures,"concat_list":merge_outputs.first().and_then(|m|m.get("concat_list")).cloned().unwrap_or(json!("")),"originals_dir":originals_dir,"originals_moved":originals_moved,"originals_failed":originals_failed,"csv":csv_path,"merge_duration_sec":reports::round3(merge_duration),"merge_size_mb":(merge_size*10.0).round_ties_even()/10.0,"methods":reports::counts(&records,"Method"),"detectors":reports::counts(&records,"Detector"),"encoders":encoders,"profile_total_sec":0.0});
         summary["duplicate_inputs_removed"] = json!(inputs.duplicate_inputs_removed);
+        summary["trim_failed_count"] = json!(trim_failed);
         summary["ocr_providers"] = json!(providers);
         // Freeze once, after report preparation and CSV writes. Final timing
         // JSON serialization, writes and stdout emission are excluded by contract.
@@ -1584,6 +1638,13 @@ mod production {
             }
             return Err(err);
         }
+        if trim_failed > 0 {
+            let reason = format!("{trim_failed} clip(s) failed to trim");
+            profile["partial"] = json!(true);
+            profile["failure_reason"] = json!(&reason);
+            summary["partial"] = json!(true);
+            summary["failure_reason"] = json!(&reason);
+        }
         reports::write_json(&profile_path, &profile).map_err(|e| e.to_string())?;
         if c.profile && !c.quiet {
             write_stdout_line(&format!(
@@ -1602,14 +1663,25 @@ mod production {
             .map_err(|e| e.to_string())?;
         write_stdout_line(&format!("SUMMARY {summary_text}")).map_err(|e| e.to_string())?;
         if let Some(backup) = &backup_dir {
-            if let Err(e) = fs::remove_dir_all(backup) {
+            if trim_failed > 0 {
+                eprintln!(
+                    "Previous output directory preserved at: {}",
+                    backup.display()
+                );
+            } else if let Err(e) = fs::remove_dir_all(backup) {
                 eprintln!(
                     "WARNING: failed to remove previous output backup {}: {e}",
                     backup.display()
                 );
             }
         }
-        Ok(if included == 0 { 2 } else { 0 })
+        Ok(if trim_failed > 0 {
+            1
+        } else if included == 0 {
+            2
+        } else {
+            0
+        })
     }
 }
 
