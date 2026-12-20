@@ -869,6 +869,72 @@ fn dry_run_keeps_planned_windows_but_never_encodes_merges_or_archives() {
 }
 
 #[test]
+fn dry_run_with_overwrite_preserves_existing_output_dir_and_writes_reports_to_fresh_dir() {
+    let f = Fixture::new(&["--dry-run", "-y"]);
+    let existing_out = f.root.join("out");
+    fs::create_dir_all(existing_out.join("clips")).unwrap();
+    fs::write(existing_out.join("clips/old_clip.mp4"), b"old-clip-data").unwrap();
+    fs::write(existing_out.join("summary.json"), b"{\"old\":true}").unwrap();
+    fs::write(existing_out.join("profile.json"), b"{\"old_profile\":true}").unwrap();
+    fs::write(existing_out.join("检测与裁剪记录.csv"), b"old-csv").unwrap();
+
+    let out = f.command().output().unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("--overwrite (-y) is ignored in --dry-run mode"),
+        "expected dry-run overwrite notice in stderr: {stderr}"
+    );
+
+    // Existing output directory contents must be completely unchanged.
+    assert_eq!(
+        fs::read(existing_out.join("clips/old_clip.mp4")).unwrap(),
+        b"old-clip-data"
+    );
+    assert_eq!(
+        fs::read(existing_out.join("summary.json")).unwrap(),
+        b"{\"old\":true}"
+    );
+    assert_eq!(
+        fs::read(existing_out.join("profile.json")).unwrap(),
+        b"{\"old_profile\":true}"
+    );
+    assert_eq!(
+        fs::read(existing_out.join("检测与裁剪记录.csv")).unwrap(),
+        b"old-csv"
+    );
+    let mut existing_entries: Vec<String> = fs::read_dir(&existing_out)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    existing_entries.sort();
+    assert_eq!(
+        existing_entries,
+        vec![
+            "clips",
+            "profile.json",
+            "summary.json",
+            "检测与裁剪记录.csv",
+        ]
+    );
+
+    // Dry-run still writes scan reports into a fresh unique directory without clips/.
+    let summary = f.summary(&out);
+    assert_eq!(summary["dry_run"], true);
+    let report_dir = PathBuf::from(summary["output_dir"].as_str().unwrap());
+    assert_ne!(report_dir, existing_out);
+    assert!(report_dir.join("summary.json").exists());
+    assert!(report_dir.join("profile.json").exists());
+    assert!(report_dir.join("检测与裁剪记录.csv").exists());
+    assert!(!report_dir.join("clips").exists());
+}
+
+#[test]
 fn trim_worker_modes_are_independent_of_ocr_jobs_and_report_effective_capacity() {
     for (trim, jobs) in [("auto", "2"), ("1", "2"), ("2", "1")] {
         let mut f = Fixture::new(&[]);

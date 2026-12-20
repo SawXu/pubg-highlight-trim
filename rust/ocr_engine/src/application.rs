@@ -438,6 +438,12 @@ mod production {
         }
         let inputs = source_files::select(&c)?;
         let paths = OutputPaths::plan(&c, &inputs).map_err(|e| e.to_string())?;
+        if c.dry_run && c.overwrite {
+            eprintln!(
+                "Notice: --overwrite (-y) is ignored in --dry-run mode; existing output directory will not be deleted or overwritten (writing dry-run reports to {}).",
+                paths.directory.display()
+            );
+        }
         let mut tools = FfmpegTools::discover(c.ffmpeg.as_deref(), c.ffprobe.as_deref())
             .map_err(|e| e.to_string())?;
         tools.verbose = c.verbose;

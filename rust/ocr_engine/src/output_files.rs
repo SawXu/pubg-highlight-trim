@@ -119,6 +119,7 @@ fn chinese_ui() -> bool {
 impl OutputPaths {
     /// Pure preflight: this method never creates, deletes, or truncates anything.
     pub fn plan(c: &Config, inputs: &Inputs) -> io::Result<Self> {
+        let overwrite = c.overwrite && !c.dry_run;
         let base = &inputs.base_folder;
         let stem = inputs
             .input_path
@@ -132,7 +133,7 @@ impl OutputPaths {
                 "pubg_highlight_trim_output".into()
             })
         });
-        let directory = resolved(&if c.overwrite {
+        let directory = resolved(&if overwrite {
             requested.clone()
         } else {
             unique_dir(&requested)?
@@ -149,7 +150,7 @@ impl OutputPaths {
         if directory.exists() && !directory.is_dir() {
             return Err(io::Error::other("Output directory is not a directory"));
         }
-        if c.overwrite && directory.join("originals").exists() {
+        if overwrite && directory.join("originals").exists() {
             return Err(io::Error::other(
                 "Refusing to overwrite an output directory containing archived originals",
             ));
@@ -208,13 +209,13 @@ impl OutputPaths {
                 return Err(io::Error::other("Merge output is a directory"));
             }
         }
-        let merged = if !c.overwrite && !c.split_targets() {
+        let merged = if !overwrite && !c.split_targets() {
             unique_path(&merged)?
         } else {
             merged
         };
         for (_, p) in &mut split_merges {
-            if !c.overwrite {
+            if !overwrite {
                 *p = unique_path(p)?
             }
         }
@@ -237,7 +238,8 @@ impl OutputPaths {
                 "Output paths changed after preflight; refusing destructive cleanup",
             ));
         }
-        if c.overwrite && self.directory.exists() {
+        let overwrite = c.overwrite && !c.dry_run;
+        if overwrite && self.directory.exists() {
             fs::remove_dir_all(&self.directory)?
         }
         if let Some(parent) = self.directory.parent() {
