@@ -18,4 +18,4 @@ The `--profile` option is independent from `--verbose`: it adds only `PROFILE ..
 
 ## Consequences
 
-Consumers such as the desktop UI can parse stdout without filtering library debug output. Troubleshooting uses `--verbose`, while performance investigations use `--profile` and receive stable timing lines. Tests in `tests/test_cli_logging.py` protect the stream, verbosity, and exit-code contract.
+Consumers such as the desktop UI can parse stdout without filtering library debug output. Troubleshooting uses `--verbose`, while performance investigations use `--profile` and receive stable timing lines. The legacy Python suite `tests/test_cli_logging.py` has been retired; this stream, verbosity, progress-protocol, and exit-code contract is now protected by the Rust test suites in `rust/ocr_engine/tests/cli_contract.rs`, `rust/ocr_engine/tests/phase_progress.rs`, and `rust/ocr_engine/tests/application_e2e.rs`.
