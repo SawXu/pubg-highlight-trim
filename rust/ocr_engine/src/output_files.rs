@@ -228,7 +228,7 @@ impl OutputPaths {
                 .collect::<io::Result<_>>()?,
         })
     }
-    pub fn prepare(&self, c: &Config, inputs: &Inputs) -> io::Result<()> {
+    pub fn prepare(&self, c: &Config, inputs: &Inputs) -> io::Result<Option<PathBuf>> {
         let checked = Self::plan(c, inputs)?;
         if checked.directory != self.directory
             || checked.merged != self.merged
@@ -239,13 +239,33 @@ impl OutputPaths {
             ));
         }
         let overwrite = c.overwrite && !c.dry_run;
-        if overwrite && self.directory.exists() {
-            fs::remove_dir_all(&self.directory)?
-        }
+        let backup = if overwrite && self.directory.exists() {
+            let name = self
+                .directory
+                .file_name()
+                .ok_or_else(|| io::Error::other("cannot determine output directory name"))?
+                .to_string_lossy();
+            let backup_path = unique_dir(&self.directory.with_file_name(format!("{name}.old")))?;
+            fs::rename(&self.directory, &backup_path)?;
+            Some(backup_path)
+        } else {
+            None
+        };
         if let Some(parent) = self.directory.parent() {
-            fs::create_dir_all(parent)?
+            if let Err(err) = fs::create_dir_all(parent) {
+                if let Some(ref backup_path) = backup {
+                    let _ = fs::rename(backup_path, &self.directory);
+                }
+                return Err(err);
+            }
         }
-        fs::create_dir(&self.directory)
+        if let Err(err) = fs::create_dir(&self.directory) {
+            if let Some(ref backup_path) = backup {
+                let _ = fs::rename(backup_path, &self.directory);
+            }
+            return Err(err);
+        }
+        Ok(backup)
     }
 }
 /// Archive only the exact sources whose completed outputs were verified, never basename matches.
