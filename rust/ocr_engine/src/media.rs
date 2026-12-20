@@ -496,7 +496,8 @@ impl ParsedFfmpegVersion {
 fn probe_tool_version(
     tool_name: &str,
     path: &Path,
-) -> Result<(String, ParsedFfmpegVersion), MediaError> {
+    allow_ffmpeg_header: bool,
+) -> Result<Option<(String, ParsedFfmpegVersion)>, MediaError> {
     let output = checked(
         Command::new(path).arg("-version"),
         Duration::from_secs(10),
@@ -512,22 +513,25 @@ fn probe_tool_version(
     let text = String::from_utf8_lossy(&output.stdout);
     let prefix = format!("{tool_name} version ");
     let first_line = text.lines().next().unwrap_or("").trim();
-    let token = first_line
+    let rest = first_line
         .strip_prefix(&prefix)
-        .and_then(|rest| rest.split_whitespace().next())
-        .and_then(safe_token)
+        .or_else(|| {
+            allow_ffmpeg_header
+                .then(|| first_line.strip_prefix("ffmpeg version "))
+                .flatten()
+        })
         .ok_or_else(|| {
             MediaError::RuntimeUnavailable(format!(
                 "Could not parse {tool_name} version from {}: unexpected `-version` output",
                 path.display()
             ))
         })?;
-    let parsed = ParsedFfmpegVersion::parse(&token).ok_or_else(|| {
-        MediaError::RuntimeUnavailable(format!(
-            "Unrecognized {tool_name} version '{token}' at {}",
-            path.display()
-        ))
-    })?;
+    let Some(token) = rest.split_whitespace().next().and_then(safe_token) else {
+        return Ok(None);
+    };
+    let Some(parsed) = ParsedFfmpegVersion::parse(&token) else {
+        return Ok(None);
+    };
     if !parsed.meets_minimum() {
         return Err(MediaError::RuntimeUnavailable(format!(
             "{tool_name} version {token} at {} is too old; FFmpeg {}.{} or newer is required",
@@ -536,18 +540,23 @@ fn probe_tool_version(
             MIN_FFMPEG_RELEASE.1
         )));
     }
-    Ok((token, parsed))
+    Ok(Some((token, parsed)))
 }
 
 fn validate_tool_versions(ffmpeg: &Path, ffprobe: &Path) -> Result<(), MediaError> {
-    let (ffmpeg_token, ffmpeg_ver) = probe_tool_version("ffmpeg", ffmpeg)?;
-    let (ffprobe_token, ffprobe_ver) = probe_tool_version("ffprobe", ffprobe)?;
-    if !ffmpeg_ver.is_compatible_with(&ffprobe_ver) {
-        return Err(MediaError::RuntimeUnavailable(format!(
-            "ffmpeg ({ffmpeg_token} at {}) and ffprobe ({ffprobe_token} at {}) versions do not match; ensure both binaries come from the same FFmpeg installation",
-            ffmpeg.display(),
-            ffprobe.display()
-        )));
+    let same_binary = ffmpeg == ffprobe;
+    let ffmpeg_ver = probe_tool_version("ffmpeg", ffmpeg, false)?;
+    let ffprobe_ver = probe_tool_version("ffprobe", ffprobe, same_binary)?;
+    if let (Some((ffmpeg_token, ffmpeg_parsed)), Some((ffprobe_token, ffprobe_parsed))) =
+        (ffmpeg_ver, ffprobe_ver)
+    {
+        if !ffmpeg_parsed.is_compatible_with(&ffprobe_parsed) {
+            return Err(MediaError::RuntimeUnavailable(format!(
+                "ffmpeg ({ffmpeg_token} at {}) and ffprobe ({ffprobe_token} at {}) versions do not match; ensure both binaries come from the same FFmpeg installation",
+                ffmpeg.display(),
+                ffprobe.display()
+            )));
+        }
     }
     Ok(())
 }
