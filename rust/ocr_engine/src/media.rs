@@ -412,26 +412,168 @@ impl TrimEncoder {
     }
 }
 
+const MIN_FFMPEG_RELEASE: (u32, u32) = (4, 4);
+const MIN_FFMPEG_GIT_REV: u64 = 101_000;
+const MIN_FFMPEG_GIT_YEAR: u32 = 2021;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ParsedFfmpegVersion {
+    Release { major: u32, minor: u32 },
+    GitRev(u64),
+    GitDate { year: u32, month: u32, day: u32 },
+}
+
+impl ParsedFfmpegVersion {
+    fn parse(token: &str) -> Option<Self> {
+        if let Some(rest) = token.strip_prefix("N-") {
+            let rev = rest.split('-').next()?.parse::<u64>().ok()?;
+            return Some(Self::GitRev(rev));
+        }
+        let date_str = token.strip_prefix("git-").unwrap_or(token);
+        let date_parts: Vec<&str> = date_str.split('-').collect();
+        if date_parts.len() >= 4
+            && date_parts[0].len() == 4
+            && date_parts[1].len() == 2
+            && date_parts[2].len() == 2
+            && (token.starts_with("git-") || date_parts[3] == "git")
+        {
+            if let (Ok(year), Ok(month), Ok(day)) = (
+                date_parts[0].parse::<u32>(),
+                date_parts[1].parse::<u32>(),
+                date_parts[2].parse::<u32>(),
+            ) {
+                return Some(Self::GitDate { year, month, day });
+            }
+        }
+        let stripped = token
+            .strip_prefix('n')
+            .or_else(|| token.strip_prefix('v'))
+            .unwrap_or(token);
+        let mut nums = stripped.split('.');
+        let major_str = nums.next()?;
+        let minor_part = nums.next()?;
+        let minor_digits: String = minor_part
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        if minor_digits.is_empty() {
+            return None;
+        }
+        let major = major_str.parse::<u32>().ok()?;
+        let minor = minor_digits.parse::<u32>().ok()?;
+        Some(Self::Release { major, minor })
+    }
+
+    fn meets_minimum(&self) -> bool {
+        match *self {
+            Self::Release { major, minor } => (major, minor) >= MIN_FFMPEG_RELEASE,
+            Self::GitRev(rev) => rev >= MIN_FFMPEG_GIT_REV,
+            Self::GitDate { year, .. } => year >= MIN_FFMPEG_GIT_YEAR,
+        }
+    }
+
+    fn is_compatible_with(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Release { major: a, .. }, Self::Release { major: b, .. }) => a == b,
+            (Self::GitRev(a), Self::GitRev(b)) => a == b,
+            (
+                Self::GitDate {
+                    year: y1,
+                    month: m1,
+                    day: d1,
+                },
+                Self::GitDate {
+                    year: y2,
+                    month: m2,
+                    day: d2,
+                },
+            ) => (y1, m1, d1) == (y2, m2, d2),
+            _ => false,
+        }
+    }
+}
+
+fn probe_tool_version(
+    tool_name: &str,
+    path: &Path,
+) -> Result<(String, ParsedFfmpegVersion), MediaError> {
+    let output = checked(
+        Command::new(path).arg("-version"),
+        Duration::from_secs(10),
+        false,
+    )
+    .map_err(|err| match err {
+        MediaError::RuntimeUnavailable(_) | MediaError::Cancelled | MediaError::Timeout(_) => err,
+        other => MediaError::RuntimeUnavailable(format!(
+            "Failed to execute {tool_name} at {}: {other}",
+            path.display()
+        )),
+    })?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    let prefix = format!("{tool_name} version ");
+    let first_line = text.lines().next().unwrap_or("").trim();
+    let token = first_line
+        .strip_prefix(&prefix)
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(safe_token)
+        .ok_or_else(|| {
+            MediaError::RuntimeUnavailable(format!(
+                "Could not parse {tool_name} version from {}: unexpected `-version` output",
+                path.display()
+            ))
+        })?;
+    let parsed = ParsedFfmpegVersion::parse(&token).ok_or_else(|| {
+        MediaError::RuntimeUnavailable(format!(
+            "Unrecognized {tool_name} version '{token}' at {}",
+            path.display()
+        ))
+    })?;
+    if !parsed.meets_minimum() {
+        return Err(MediaError::RuntimeUnavailable(format!(
+            "{tool_name} version {token} at {} is too old; FFmpeg {}.{} or newer is required",
+            path.display(),
+            MIN_FFMPEG_RELEASE.0,
+            MIN_FFMPEG_RELEASE.1
+        )));
+    }
+    Ok((token, parsed))
+}
+
+fn validate_tool_versions(ffmpeg: &Path, ffprobe: &Path) -> Result<(), MediaError> {
+    let (ffmpeg_token, ffmpeg_ver) = probe_tool_version("ffmpeg", ffmpeg)?;
+    let (ffprobe_token, ffprobe_ver) = probe_tool_version("ffprobe", ffprobe)?;
+    if !ffmpeg_ver.is_compatible_with(&ffprobe_ver) {
+        return Err(MediaError::RuntimeUnavailable(format!(
+            "ffmpeg ({ffmpeg_token} at {}) and ffprobe ({ffprobe_token} at {}) versions do not match; ensure both binaries come from the same FFmpeg installation",
+            ffmpeg.display(),
+            ffprobe.display()
+        )));
+    }
+    Ok(())
+}
+
 /// Search explicit path, release roots, environment directory, PATH, then Shutter Encoder.
 pub fn find_binary(name: &str, explicit: Option<&Path>) -> Result<PathBuf, MediaError> {
     if let Some(path) = explicit {
-        return if path.exists() {
-            Ok(path.into())
-        } else {
-            Err(MediaError::InvalidInput(format!(
+        if !path.exists() {
+            return Err(MediaError::InvalidInput(format!(
                 "Explicit {name} path does not exist: {}",
                 path.display()
-            )))
-        };
+            )));
+        }
+        if !path.is_file() {
+            return Err(MediaError::InvalidInput(format!(
+                "Explicit {name} path is not a file: {}",
+                path.display()
+            )));
+        }
+        return Ok(path.into());
     }
     let mut roots = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(parent) = exe.parent() {
             roots.push(parent.to_path_buf());
         }
-    }
-    if let Ok(cwd) = std::env::current_dir() {
-        roots.push(cwd);
     }
     // Source-run crate root is also a runtime root, matching Python runtime_roots.
     roots.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."));
@@ -453,7 +595,7 @@ pub fn find_binary(name: &str, explicit: Option<&Path>) -> Result<PathBuf, Media
     ]);
     for dir in dirs {
         let path = dir.join(name);
-        if path.exists() {
+        if path.is_file() {
             return Ok(path);
         }
     }
@@ -461,9 +603,12 @@ pub fn find_binary(name: &str, explicit: Option<&Path>) -> Result<PathBuf, Media
 }
 impl FfmpegTools {
     pub fn discover(ffmpeg: Option<&Path>, ffprobe: Option<&Path>) -> Result<Self, MediaError> {
+        let ffmpeg = find_binary("ffmpeg.exe", ffmpeg)?;
+        let ffprobe = find_binary("ffprobe.exe", ffprobe)?;
+        validate_tool_versions(&ffmpeg, &ffprobe)?;
         Ok(Self {
-            ffmpeg: find_binary("ffmpeg.exe", ffmpeg)?,
-            ffprobe: find_binary("ffprobe.exe", ffprobe)?,
+            ffmpeg,
+            ffprobe,
             verbose: false,
         })
     }
@@ -939,5 +1084,242 @@ impl FfmpegFrameSource {
             return Ok(None);
         }
         Ok(BgrFrame::new(self.width, self.height, output.stdout).ok())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "pubg-media-test-{label}-{}-{id}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write_fake_tool(dir: &Path, filename: &str, body: &str) -> PathBuf {
+        let path = dir.join(filename);
+        fs::write(&path, body).unwrap();
+        path
+    }
+
+    #[test]
+    fn explicit_path_rejects_missing_and_directory() {
+        let dir = TempDir::new("explicit");
+        let missing = dir.path().join("does-not-exist.exe");
+        let err = find_binary("ffmpeg.exe", Some(&missing)).unwrap_err();
+        assert!(
+            matches!(err, MediaError::InvalidInput(_)),
+            "expected InvalidInput, got {err:?}"
+        );
+        assert!(
+            err.to_string().contains("does not exist"),
+            "unexpected error: {err}"
+        );
+
+        let err = find_binary("ffmpeg.exe", Some(dir.path())).unwrap_err();
+        assert!(
+            matches!(err, MediaError::InvalidInput(_)),
+            "expected InvalidInput for directory, got {err:?}"
+        );
+        assert!(
+            err.to_string().contains("is not a file"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn discovery_does_not_hijack_from_cwd() {
+        struct CwdGuard(PathBuf);
+        impl Drop for CwdGuard {
+            fn drop(&mut self) {
+                let _ = std::env::set_current_dir(&self.0);
+            }
+        }
+        let dir = TempDir::new("cwd-hijack");
+        let direct = dir.path().join("ffmpeg.exe");
+        fs::write(&direct, b"fake").unwrap();
+        let vendor = dir.path().join("vendor/ffmpeg");
+        fs::create_dir_all(&vendor).unwrap();
+        let vendored = vendor.join("ffmpeg.exe");
+        fs::write(&vendored, b"fake").unwrap();
+
+        let original_cwd = std::env::current_dir().unwrap();
+        let _guard = CwdGuard(original_cwd);
+        std::env::set_current_dir(dir.path()).unwrap();
+
+        // Without explicit path, discovery must never return a binary from cwd.
+        if let Ok(found) = find_binary("ffmpeg.exe", None) {
+            assert!(
+                !found.starts_with(dir.path()),
+                "find_binary hijacked binary from cwd: {}",
+                found.display()
+            );
+        }
+
+        // Explicit path still works for files inside cwd.
+        let explicit = find_binary("ffmpeg.exe", Some(&direct)).unwrap();
+        assert_eq!(explicit, direct);
+    }
+
+    #[test]
+    fn parses_and_validates_ffmpeg_version_tokens() {
+        assert_eq!(
+            ParsedFfmpegVersion::parse("7.1.1-essentials_build-www.gyan.dev"),
+            Some(ParsedFfmpegVersion::Release { major: 7, minor: 1 })
+        );
+        assert_eq!(
+            ParsedFfmpegVersion::parse("n7.1-12-gabcdef"),
+            Some(ParsedFfmpegVersion::Release { major: 7, minor: 1 })
+        );
+        assert_eq!(
+            ParsedFfmpegVersion::parse("N-127021-ge0c94b2d1c-20260930"),
+            Some(ParsedFfmpegVersion::GitRev(127021))
+        );
+        assert_eq!(
+            ParsedFfmpegVersion::parse("2026-09-30-git-abcdef1234-essentials_build"),
+            Some(ParsedFfmpegVersion::GitDate {
+                year: 2026,
+                month: 9,
+                day: 30
+            })
+        );
+        assert_eq!(ParsedFfmpegVersion::parse("garbage"), None);
+
+        assert!(ParsedFfmpegVersion::Release { major: 4, minor: 4 }.meets_minimum());
+        assert!(!ParsedFfmpegVersion::Release { major: 4, minor: 3 }.meets_minimum());
+        assert!(ParsedFfmpegVersion::GitRev(127021).meets_minimum());
+        assert!(!ParsedFfmpegVersion::GitRev(90000).meets_minimum());
+        assert!(ParsedFfmpegVersion::GitDate {
+            year: 2021,
+            month: 1,
+            day: 1
+        }
+        .meets_minimum());
+        assert!(!ParsedFfmpegVersion::GitDate {
+            year: 2020,
+            month: 12,
+            day: 31
+        }
+        .meets_minimum());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn discover_validates_version_minimum_and_consistency() {
+        let dir = TempDir::new("versions");
+
+        // Matching release versions (same major) succeed.
+        let ff_71 = write_fake_tool(
+            dir.path(),
+            "ffmpeg_71.cmd",
+            "@echo off\r\necho ffmpeg version 7.1.1-essentials_build Copyright (c) 2000-2025\r\n",
+        );
+        let fp_70 = write_fake_tool(
+            dir.path(),
+            "ffprobe_70.cmd",
+            "@echo off\r\necho ffprobe version 7.0.2-essentials_build Copyright (c) 2000-2025\r\n",
+        );
+        assert!(FfmpegTools::discover(Some(&ff_71), Some(&fp_70)).is_ok());
+
+        // Matching BtbN nightly git rev succeeds.
+        let ff_git = write_fake_tool(
+            dir.path(),
+            "ffmpeg_git.cmd",
+            "@echo off\r\necho ffmpeg version N-127021-ge0c94b2d1c-20260930 Copyright (c) 2000-2026\r\n",
+        );
+        let fp_git = write_fake_tool(
+            dir.path(),
+            "ffprobe_git.cmd",
+            "@echo off\r\necho ffprobe version N-127021-ge0c94b2d1c-20260930 Copyright (c) 2000-2026\r\n",
+        );
+        assert!(FfmpegTools::discover(Some(&ff_git), Some(&fp_git)).is_ok());
+
+        // Mismatched major versions fail with a readable error.
+        let fp_61 = write_fake_tool(
+            dir.path(),
+            "ffprobe_61.cmd",
+            "@echo off\r\necho ffprobe version 6.1.1 Copyright (c) 2000-2024\r\n",
+        );
+        let err = FfmpegTools::discover(Some(&ff_71), Some(&fp_61)).unwrap_err();
+        assert!(
+            matches!(err, MediaError::RuntimeUnavailable(_)),
+            "expected RuntimeUnavailable, got {err:?}"
+        );
+        assert!(
+            err.to_string().contains("do not match"),
+            "unexpected error: {err}"
+        );
+
+        // Mismatched release vs git build fails.
+        let err = FfmpegTools::discover(Some(&ff_71), Some(&fp_git)).unwrap_err();
+        assert!(
+            err.to_string().contains("do not match"),
+            "unexpected error: {err}"
+        );
+
+        // Too-old version fails with a readable error.
+        let ff_old = write_fake_tool(
+            dir.path(),
+            "ffmpeg_old.cmd",
+            "@echo off\r\necho ffmpeg version 4.3.2 Copyright (c) 2000-2021\r\n",
+        );
+        let fp_old = write_fake_tool(
+            dir.path(),
+            "ffprobe_old.cmd",
+            "@echo off\r\necho ffprobe version 4.3.2 Copyright (c) 2000-2021\r\n",
+        );
+        let err = FfmpegTools::discover(Some(&ff_old), Some(&fp_old)).unwrap_err();
+        assert!(
+            matches!(err, MediaError::RuntimeUnavailable(_)),
+            "expected RuntimeUnavailable, got {err:?}"
+        );
+        assert!(
+            err.to_string().contains("is too old"),
+            "unexpected error: {err}"
+        );
+
+        // Unparseable version output fails.
+        let ff_bad = write_fake_tool(
+            dir.path(),
+            "ffmpeg_bad.cmd",
+            "@echo off\r\necho not ffmpeg output\r\n",
+        );
+        let err = FfmpegTools::discover(Some(&ff_bad), Some(&fp_70)).unwrap_err();
+        assert!(
+            err.to_string().contains("Could not parse ffmpeg version"),
+            "unexpected error: {err}"
+        );
+
+        // Non-zero exit code fails.
+        let ff_fail = write_fake_tool(
+            dir.path(),
+            "ffmpeg_fail.cmd",
+            "@echo off\r\necho broken 1>&2\r\nexit /b 1\r\n",
+        );
+        let err = FfmpegTools::discover(Some(&ff_fail), Some(&fp_70)).unwrap_err();
+        assert!(
+            err.to_string().contains("Failed to execute ffmpeg"),
+            "unexpected error: {err}"
+        );
     }
 }
