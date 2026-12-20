@@ -544,13 +544,20 @@ mod tests {
             serde_json::from_slice::<serde_json::Value>(&fs::read(&json_path).unwrap()).unwrap(),
             json!({"ok": true})
         );
-        assert_eq!(fs::read_to_string(&summary_path).unwrap(), "{\"summary\":1}");
+        assert_eq!(
+            fs::read_to_string(&summary_path).unwrap(),
+            "{\"summary\":1}"
+        );
 
         let entries: Vec<_> = fs::read_dir(&dir)
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(entries.len(), 3, "unexpected leftover temp files: {entries:?}");
+        assert_eq!(
+            entries.len(),
+            3,
+            "unexpected leftover temp files: {entries:?}"
+        );
 
         fs::remove_dir_all(dir).unwrap();
     }
@@ -585,7 +592,11 @@ mod tests {
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(entries.len(), 2, "unexpected leftover temp files: {entries:?}");
+        assert_eq!(
+            entries.len(),
+            2,
+            "unexpected leftover temp files: {entries:?}"
+        );
 
         fs::remove_dir_all(dir).unwrap();
     }
