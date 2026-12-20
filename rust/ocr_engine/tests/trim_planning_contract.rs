@@ -257,7 +257,7 @@ impl Fixture {
         let c =
             Config::try_parse_from(std::iter::once("app").chain(args.iter().map(String::as_str)))
                 .unwrap();
-        let mut settings = EngineSettings::from_config(&c).unwrap();
+        let settings = EngineSettings::from_config(&c).unwrap();
         match old {
             Some(v) => std::env::set_var("PUBG_OCR_MODEL_DIR", v),
             None => std::env::remove_var("PUBG_OCR_MODEL_DIR"),
@@ -266,7 +266,6 @@ impl Fixture {
             Some(v) => std::env::set_var("PUBG_OCR_THREADS", v),
             None => std::env::remove_var("PUBG_OCR_THREADS"),
         }
-        settings.identity.push_str(":effective-threads=1");
         let inputs = source_files::select(&c).unwrap();
         for (index, source) in inputs.sources.iter().enumerate() {
             let key = persistent_cache::cache_key(

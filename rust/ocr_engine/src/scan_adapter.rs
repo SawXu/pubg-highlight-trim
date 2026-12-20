@@ -59,6 +59,27 @@ pub fn planning_detections(
         .map_err(|e| e.to_string())
 }
 
+/// Stable OCR engine identity used in persistent cache keys.
+/// Intentionally excludes `--jobs` and runtime CPU-derived effective threads so
+/// changing concurrency or moving across machines does not invalidate the cache.
+#[cfg_attr(not(feature = "onnx"), allow(dead_code))]
+pub(crate) fn cache_identity(
+    manifest: &crate::ModelManifest,
+    provider_name: &str,
+    config: &Config,
+) -> String {
+    let fallback = config.ocr_provider.allows_fallback();
+    let device_id = config.ocr_device_id;
+    let threads = config.ocr_threads.max(1);
+    format!(
+        "application-scanner-v7:reading-order-v3:{}:{}:{}:{}:{provider_name}:{device_id}:fallback={fallback}:{threads}",
+        manifest.model_version,
+        manifest.detector_sha256,
+        manifest.recognizer_sha256,
+        manifest.dictionary_sha256
+    )
+}
+
 #[cfg(feature = "onnx")]
 mod production {
     use super::*;
@@ -111,20 +132,8 @@ mod production {
             let fallback = config.ocr_provider.allows_fallback();
             let device_id = config.ocr_device_id;
             let p = crate::provider_name(provider);
-            let threads = std::env::var("PUBG_OCR_THREADS")
-                .map(|s| {
-                    s.parse::<usize>()
-                        .map_err(|_| "PUBG_OCR_THREADS must be an integer".to_string())
-                })
-                .unwrap_or(Ok(1))?
-                .max(1);
-            let identity = format!(
-                "application-scanner-v7:reading-order-v3:{}:{}:{}:{}:{p}:{device_id}:fallback={fallback}:{threads}",
-                manifest.model_version,
-                manifest.detector_sha256,
-                manifest.recognizer_sha256,
-                manifest.dictionary_sha256
-            );
+            let threads = config.ocr_threads.max(1);
+            let identity = cache_identity(&manifest, p, config);
             Ok(Self {
                 model_dir,
                 manifest,
@@ -266,3 +275,30 @@ mod production {
 }
 #[cfg(feature = "onnx")]
 pub use production::*;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+    use std::path::PathBuf;
+
+    #[test]
+    fn cache_identity_is_invariant_across_jobs() {
+        let manifest_path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("models/pp_ocrv6_medium.json");
+        let manifest = crate::ModelManifest::from_json_file(&manifest_path).unwrap();
+
+        let cfg_jobs_1 =
+            Config::try_parse_from(["pubg-highlight-trim", "--jobs", "1", "--ocr-threads", "2"])
+                .unwrap();
+        let cfg_jobs_2 =
+            Config::try_parse_from(["pubg-highlight-trim", "--jobs", "2", "--ocr-threads", "2"])
+                .unwrap();
+
+        let id_1 = cache_identity(&manifest, "cpu", &cfg_jobs_1);
+        let id_2 = cache_identity(&manifest, "cpu", &cfg_jobs_2);
+
+        assert_eq!(id_1, id_2);
+        assert!(!id_1.contains("effective-threads"));
+    }
+}

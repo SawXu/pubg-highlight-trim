@@ -142,6 +142,7 @@ OCR 选项（进阶）：
 | `--ocr-width` | `768` | OCR ROI 降采样宽度；`0` 禁用 |
 | `--ocr-provider` | `auto` | 推理模式：`auto`、`cpu`、`directml`、`directml-only`；大小写不敏感，`dml` 为 `directml` 别名 |
 | `--ocr-device-id` | `0` | 非负推理设备序号（0–2147483647），用于 DirectML |
+| `--ocr-threads` | `1` | 每个 OCR worker 的 CPU 推理线程数（正整数；也支持 `PUBG_OCR_THREADS` 环境变量，运行时受 CPU 核数 / `--jobs` 上限约束） |
 | `--no-brightness-gate` | 关 | 禁用粗扫描前的 Rust 亮色描边文字门控 |
 | `--brightness-gate-mode` / `--gate-mode` | `light` | 粗扫描前的门控严格度：`light` 仅跳过近乎全黑的帧，`full` 额外检查亮色描边字形和横向文字结构，`none` 完全不过滤 |
 

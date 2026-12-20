@@ -142,8 +142,7 @@ fn full_batch_preserves_clips_concat_skipped_records_and_later_more_complete_con
             std::iter::once("pubg_highlight_trim".to_string()).chain(args.clone()),
         );
         let inputs = source_files::select(&c).unwrap();
-        let mut settings = EngineSettings::discover().unwrap();
-        settings.identity.push_str(":effective-threads=1");
+        let settings = EngineSettings::discover().unwrap();
         for (index, source) in inputs.sources.iter().enumerate() {
             let config = source_config(&c, source, None);
             let key = persistent_cache::cache_key(
