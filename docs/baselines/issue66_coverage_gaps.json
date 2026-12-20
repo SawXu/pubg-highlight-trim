@@ -25,7 +25,9 @@
     "cache_identity_and_corruption": "persistent_cache and real application_e2e cache cases",
     "media_runtime_failure_and_timeout": "media, media_errors and media_launch_failure",
     "source_language_and_target_selection": "source_profiles and application_files",
-    "output_alias_and_cancellation": "application_contract, media_output and cancellation",
+    "output_alias_and_cancellation": "application_contract, media_output, cancellation and cli_contract",
+    "cli_defaults_and_issue66_replay": "cli_contract (issue66_cli_contract.json defaults, argument_cases, invalid_argument_cases, lifecycle_contract, cwd discovery, split-merge naming, priority_windows)",
+    "phase_progress_protocol": "phase_progress (non-ignored dedupe callback tests in ocr-rust.yml; synthetic-media CLI progress tests in windows-assurance.yml)",
     "real_ocr_trim_merge_and_reports": "mandatory provisioned end_to_end and application_e2e",
     "model_and_package_tools": "xtask CLI, tools_parity, real_roi and retirement_contract"
   },
@@ -37,8 +39,6 @@
     "independent two-axis Standards/Spec review with findings dispositioned"
   ],
   "verification_ledger": "docs/rust-migration-verification.md",
-  "status": "final_rust_ci_pending",
-  "pending_acceptance": [
-    "latest full Rust test/assurance CI 39186555704 at 53fce44; actual executed ignored/model/media/CLI/license results must be observed, not inferred from release success"
-  ]
+  "status": "rust_contract_gates_active",
+  "notes": "Historical issue66 baseline is replayed by rust/ocr_engine/tests/cli_contract.rs and rust/ocr_engine/tests/frozen_report_contract.rs; phase_progress synthetic-media CLI protocol tests are wired into windows-assurance.yml (requires provisioned FFmpeg and pinned OCR models)."
 }
