@@ -5,7 +5,8 @@ fn main() -> ExitCode {
     let c = match Config::try_parse() {
         Ok(c) => c,
         Err(e) if matches!(e.kind(), ErrorKind::DisplayHelp | ErrorKind::DisplayVersion) => {
-            print!("{e}");
+            let _ =
+                std::io::Write::write_all(&mut std::io::stdout().lock(), e.to_string().as_bytes());
             return ExitCode::SUCCESS;
         }
         Err(e) => {

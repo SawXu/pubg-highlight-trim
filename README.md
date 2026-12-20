@@ -115,6 +115,7 @@ Run `pubg-highlight-trim --help` to see all options.
 | `--split-merge-by-target` | off | With `--target both`, merge self-death and own-kill clips into separate videos; default remains the mixed output |
 | `-y`, `--overwrite` | off | Overwrite output dir/merged file instead of creating unique names |
 | `--verbose` | off | Print startup settings and third-party OCR diagnostics; default output suppresses library noise |
+| `--quiet` | off | Suppress per-source `INCLUDE`/`SKIP`/`PROFILE` lines on stdout, keeping only `PROGRESS` and `SUMMARY` |
 | `--profile` | off | Print per-source timings and final stage timings; `profile.json` is written even without this flag |
 | `--fast-path` | off | Enable adaptive sampling (overrides `--sampling-mode`) and default persistent scan cache at `<input_base>\.pubg_highlight_trim_cache` unless `--cache-dir` is set; conflicts with `--no-fast-path` |
 | `--no-fast-path` | off | Force `fixed` sampling (overrides `--sampling-mode`) and disable persistent scan caching even if `--cache-dir` is set; conflicts with `--fast-path` |
