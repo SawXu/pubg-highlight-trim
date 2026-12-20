@@ -369,7 +369,7 @@ pub fn archive_sources(sources: &[PathBuf], outdir: &Path) -> io::Result<(PathBu
         match result {
             Ok(()) => {
                 moved += 1;
-                println!(
+                eprintln!(
                     "ARCHIVE {} -> {}",
                     src.file_name().unwrap().to_string_lossy(),
                     dest.display()

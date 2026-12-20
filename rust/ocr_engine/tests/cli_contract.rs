@@ -188,6 +188,16 @@ fn issue66_lifecycle_contract_invariants() {
     assert_eq!(lc["profile_prefix"].as_str(), Some("PROFILE "));
     assert_eq!(lc["summary_encoding"].as_str(), Some("UTF-8 JSON"));
     assert_eq!(lc["csv_encoding"].as_str(), Some("UTF-8 BOM"));
+    let prefixes: Vec<&str> = lc["stdout_prefixes"]
+        .as_array()
+        .expect("stdout_prefixes array")
+        .iter()
+        .map(|v| v.as_str().expect("stdout prefix string"))
+        .collect();
+    assert_eq!(
+        prefixes,
+        vec!["PROGRESS ", "[NN/N] INCLUDE ", "[NN/N] SKIP ", "SUMMARY "]
+    );
 
     // Help and version exit 0 without requiring OCR models or media tools.
     for flag in ["--help", "--version"] {
