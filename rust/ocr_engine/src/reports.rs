@@ -2,7 +2,6 @@
 use crate::planning::Detection;
 use std::{
     collections::BTreeMap,
-    fs,
     io::{self, Write},
     path::Path,
 };
@@ -406,16 +405,18 @@ fn candidate_record(run_id: &str, row: &Record, cache_status: &str) -> Record {
     r
 }
 pub fn write_csv(path: &Path, columns: &[&str], records: &[Record]) -> io::Result<()> {
-    let mut file = io::BufWriter::new(fs::File::create(path)?);
-    file.write_all(b"\xef\xbb\xbf")?;
-    let mut writer = csv::WriterBuilder::new()
-        .terminator(csv::Terminator::CRLF)
-        .from_writer(file);
-    writer.write_record(columns)?;
-    for r in records {
-        writer.write_record(columns.iter().map(|k| get(r, k)))?
-    }
-    writer.flush()
+    crate::persistent_cache::atomic_write_with(path, |file| {
+        let mut buffered = io::BufWriter::new(file);
+        buffered.write_all(b"\xef\xbb\xbf")?;
+        let mut writer = csv::WriterBuilder::new()
+            .terminator(csv::Terminator::CRLF)
+            .from_writer(buffered);
+        writer.write_record(columns)?;
+        for r in records {
+            writer.write_record(columns.iter().map(|k| get(r, k)))?;
+        }
+        writer.flush()
+    })
 }
 pub fn write_records(
     directory: &Path,
@@ -474,10 +475,11 @@ pub(crate) fn encode_summary(
     Ok(text)
 }
 pub fn write_json(path: &Path, value: &serde_json::Value) -> io::Result<()> {
-    fs::write(
-        path,
-        serde_json::to_vec_pretty(value).map_err(io::Error::other)?,
-    )
+    let bytes = serde_json::to_vec_pretty(value).map_err(io::Error::other)?;
+    crate::persistent_cache::atomic_write_bytes(path, &bytes)
+}
+pub fn write_text(path: &Path, text: &str) -> io::Result<()> {
+    crate::persistent_cache::atomic_write_bytes(path, text.as_bytes())
 }
 pub fn counts(records: &[Record], field: &str) -> BTreeMap<String, usize> {
     let mut counts = BTreeMap::new();
@@ -497,4 +499,94 @@ pub fn source_total(records: &[Record], field: &str) -> f64 {
 }
 pub fn round3(n: f64) -> f64 {
     (n * 1000.0).round_ties_even() / 1000.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::fs;
+
+    fn temp_dir(label: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "pubg-reports-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn atomic_report_writes_replace_existing_and_leave_no_temp_files() {
+        let dir = temp_dir("atomic-ok");
+        let csv_path = dir.join("records.csv");
+        let json_path = dir.join("profile.json");
+        let summary_path = dir.join("summary.json");
+
+        fs::write(&csv_path, b"old csv").unwrap();
+        fs::write(&json_path, b"old json").unwrap();
+        fs::write(&summary_path, b"old summary").unwrap();
+
+        let mut row = Record::new();
+        row.insert("Name".into(), "clip.mp4".into());
+        write_csv(&csv_path, &["Name"], &[row]).unwrap();
+        write_json(&json_path, &json!({"ok": true})).unwrap();
+        write_text(&summary_path, "{\"summary\":1}").unwrap();
+
+        let csv_bytes = fs::read(&csv_path).unwrap();
+        assert!(csv_bytes.starts_with(b"\xef\xbb\xbf"));
+        assert!(String::from_utf8_lossy(&csv_bytes).contains("clip.mp4"));
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&fs::read(&json_path).unwrap()).unwrap(),
+            json!({"ok": true})
+        );
+        assert_eq!(fs::read_to_string(&summary_path).unwrap(), "{\"summary\":1}");
+
+        let entries: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries.len(), 3, "unexpected leftover temp files: {entries:?}");
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn atomic_write_failure_preserves_existing_file_and_cleans_temp() {
+        let dir = temp_dir("atomic-fail");
+        let target = dir.join("existing.json");
+        fs::write(&target, b"{\"preserved\":true}").unwrap();
+
+        let err = crate::persistent_cache::atomic_write_with(&target, |file| {
+            file.write_all(b"partial-corrupt")?;
+            Err(io::Error::other("simulated write failure"))
+        })
+        .unwrap_err();
+        assert_eq!(err.to_string(), "simulated write failure");
+
+        // Existing file must remain intact and not truncated.
+        assert_eq!(fs::read(&target).unwrap(), b"{\"preserved\":true}");
+        // Temporary file must be cleaned up.
+        let entries: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["existing.json"]);
+
+        // Replacing a directory fails; temp file must still be cleaned up.
+        let dir_target = dir.join("as_dir");
+        fs::create_dir(&dir_target).unwrap();
+        assert!(write_json(&dir_target, &json!({"a": 1})).is_err());
+        let entries: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries.len(), 2, "unexpected leftover temp files: {entries:?}");
+
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

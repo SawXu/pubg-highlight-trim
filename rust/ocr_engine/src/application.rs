@@ -1227,7 +1227,7 @@ mod production {
             c.molotov_elim_before.max(0.0),
         )
         .map_err(|e| e.to_string())?;
-        fs::write(paths.directory.join("summary.json"), &summary_text)
+        reports::write_text(&paths.directory.join("summary.json"), &summary_text)
             .map_err(|e| e.to_string())?;
         println!("SUMMARY {summary_text}");
         Ok(if included == 0 { 2 } else { 0 })
