@@ -206,6 +206,13 @@ pub struct VideoInfo {
     pub height: u32,
     pub duration: f64,
 }
+#[derive(Debug, Clone, PartialEq)]
+pub struct SourceMetadata {
+    pub width: u32,
+    pub height: u32,
+    pub duration: f64,
+    pub codec_name: Option<String>,
+}
 
 impl FfmpegTools {
     /// Best-effort diagnostics only; never reclassify a source as unreadable.
@@ -696,12 +703,39 @@ impl FfmpegTools {
         path: &Path,
         timeout: Duration,
     ) -> Result<VideoInfo, MediaError> {
-        let (width, height) = self.dimensions_with_timeout(path, timeout)?;
+        let meta = self.probe_metadata_with_timeout(path, timeout)?;
         Ok(VideoInfo {
-            width,
-            height,
-            duration: self.duration_with_timeout(path, timeout)?,
+            width: meta.width,
+            height: meta.height,
+            duration: meta.duration,
         })
+    }
+    /// Single ffprobe call returning codec, dimensions, and container duration.
+    pub fn probe_metadata(&self, path: &Path) -> Result<SourceMetadata, MediaError> {
+        self.probe_metadata_with_timeout(path, Duration::from_secs(60))
+    }
+    pub fn probe_metadata_with_timeout(
+        &self,
+        path: &Path,
+        timeout: Duration,
+    ) -> Result<SourceMetadata, MediaError> {
+        let output = probe_output(
+            Command::new(&self.ffprobe)
+                .args([
+                    "-v",
+                    "error",
+                    "-select_streams",
+                    "v:0",
+                    "-show_entries",
+                    "stream=codec_name,width,height:format=duration",
+                    "-of",
+                    "default=noprint_wrappers=1",
+                ])
+                .arg(path),
+            timeout,
+            self.verbose,
+        )?;
+        parse_merged_probe_output(&String::from_utf8_lossy(&output.stdout), path)
     }
     /// Probe the selected video stream before choosing a compatible output format.
     fn source_video_format(&self, path: &Path) -> Result<SourceVideoFormat, MediaError> {
@@ -943,6 +977,58 @@ impl FfmpegTools {
         Ok(list_path)
     }
 }
+fn parse_merged_probe_output(stdout: &str, path: &Path) -> Result<SourceMetadata, MediaError> {
+    let mut width: Option<u32> = None;
+    let mut height: Option<u32> = None;
+    let mut duration: Option<f64> = None;
+    let mut codec_name: Option<String> = None;
+    for line in stdout.lines() {
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let value = value.trim();
+        match key {
+            "width" if width.is_none() => {
+                width = value.parse::<u32>().ok().filter(|&w| w > 0);
+            }
+            "height" if height.is_none() => {
+                height = value.parse::<u32>().ok().filter(|&h| h > 0);
+            }
+            "duration" if duration.is_none() => {
+                duration = value
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|d| d.is_finite() && *d >= 0.0);
+            }
+            "codec_name" if codec_name.is_none() => {
+                if !matches!(value, "" | "unknown" | "N/A") {
+                    codec_name = safe_token(value);
+                }
+            }
+            _ => {}
+        }
+    }
+    let (Some(width), Some(height)) = (width, height) else {
+        return Err(MediaError::VideoUnreadable(format!(
+            "ffprobe reported invalid dimensions for {}",
+            path.display()
+        )));
+    };
+    let Some(duration) = duration else {
+        return Err(MediaError::VideoUnreadable(format!(
+            "invalid duration for {}",
+            path.display()
+        )));
+    };
+    Ok(SourceMetadata {
+        width,
+        height,
+        duration,
+        codec_name,
+    })
+}
+
 fn create_parent(path: &Path) -> io::Result<()> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
@@ -1330,5 +1416,60 @@ mod tests {
             err.to_string().contains("Failed to execute ffmpeg"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn parse_merged_probe_output_extracts_codec_dimensions_and_duration() {
+        let path = Path::new("clip.mp4");
+        let parsed = parse_merged_probe_output(
+            "codec_name=h264\r\nwidth=1920\r\nheight=1080\r\nduration=62.500000\r\n",
+            path,
+        )
+        .unwrap();
+        assert_eq!(
+            parsed,
+            SourceMetadata {
+                width: 1920,
+                height: 1080,
+                duration: 62.5,
+                codec_name: Some("h264".into()),
+            }
+        );
+
+        // Missing or N/A codec_name is allowed and yields None.
+        let no_codec = parse_merged_probe_output(
+            "codec_name=N/A\nwidth=1280\nheight=720\nduration=0.0\n",
+            path,
+        )
+        .unwrap();
+        assert_eq!(no_codec.codec_name, None);
+        assert_eq!(no_codec.width, 1280);
+        assert_eq!(no_codec.height, 720);
+        assert_eq!(no_codec.duration, 0.0);
+
+        // Missing dimensions fails with VideoUnreadable.
+        let missing_dims = parse_merged_probe_output(
+            "codec_name=hevc\nwidth=0\nheight=1080\nduration=10.0\n",
+            path,
+        )
+        .unwrap_err();
+        assert!(matches!(missing_dims, MediaError::VideoUnreadable(_)));
+        assert!(missing_dims.to_string().contains("invalid dimensions"));
+
+        // Missing or invalid duration fails with VideoUnreadable.
+        let bad_duration = parse_merged_probe_output(
+            "codec_name=hevc\nwidth=1920\nheight=1080\nduration=N/A\n",
+            path,
+        )
+        .unwrap_err();
+        assert!(matches!(bad_duration, MediaError::VideoUnreadable(_)));
+        assert!(bad_duration.to_string().contains("invalid duration"));
+
+        let neg_duration = parse_merged_probe_output(
+            "codec_name=hevc\nwidth=1920\nheight=1080\nduration=-1.5\n",
+            path,
+        )
+        .unwrap_err();
+        assert!(matches!(neg_duration, MediaError::VideoUnreadable(_)));
     }
 }
