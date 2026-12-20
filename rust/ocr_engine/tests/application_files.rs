@@ -2,7 +2,9 @@ use clap::Parser;
 use pubg_ocr_engine::{
     config::Config,
     output_files::{archive_sources, OutputPaths},
-    source_files::{discover_candidates, language_counts, read_candidates, select},
+    source_files::{
+        discover_candidates, language_counts, read_candidates, select, validate_candidate_csv,
+    },
 };
 use std::{
     fs,
@@ -225,6 +227,12 @@ fn candidate_reader_supports_bom_quoted_names_and_ocr_event_precedence() {
     let c = read_candidates(Some(&p)).unwrap();
     assert_eq!(c["录像,一.mp4"], vec![4.25, 6.0]);
     assert!(!c.contains_key("ignored"));
+    assert!(read_candidates(None).unwrap().is_empty());
+    let missing = t.0.join("missing.csv");
+    assert!(read_candidates(Some(&missing)).is_err());
+    assert!(validate_candidate_csv(&p).is_ok());
+    assert!(validate_candidate_csv(&missing).is_err());
+    assert!(validate_candidate_csv(&t.0).is_err());
 }
 #[test]
 fn automatic_candidate_discovery_checks_siblings_and_can_be_disabled() {

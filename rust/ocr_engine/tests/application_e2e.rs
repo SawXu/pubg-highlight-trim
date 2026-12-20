@@ -234,6 +234,12 @@ fn candidate_discovery_enables_fast_scan_but_multikill_and_match_end_force_full_
         same_file::is_same_file(Path::new(s["candidate_csv"].as_str().unwrap()), &candidate)
             .unwrap()
     );
+    assert_eq!(s["candidate_csv_requested"], "");
+    assert!(same_file::is_same_file(
+        Path::new(s["candidate_csv_used"].as_str().unwrap()),
+        &candidate
+    )
+    .unwrap());
     assert_eq!(s["full_scan"], false);
     let r = rows(&out.join("检测与裁剪记录.csv"));
     assert_eq!(r.len(), 3);
