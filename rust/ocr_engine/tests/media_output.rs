@@ -97,9 +97,15 @@ fn cleanup_stale_partials_removes_dead_pid_but_keeps_live_and_unrelated() {
     cleanup_stale_partials(&root);
 
     assert!(live_dir.exists(), "must not delete current process partial");
-    assert!(unrelated_dir.exists(), "must not delete unrelated directory");
+    assert!(
+        unrelated_dir.exists(),
+        "must not delete unrelated directory"
+    );
     #[cfg(any(windows, target_os = "linux"))]
-    assert!(!dead_dir.exists(), "must remove stale partial from dead PID");
+    assert!(
+        !dead_dir.exists(),
+        "must remove stale partial from dead PID"
+    );
 
     fs::remove_dir_all(root).unwrap();
 }
