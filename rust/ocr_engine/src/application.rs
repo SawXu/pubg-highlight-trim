@@ -11,6 +11,91 @@ pub fn run(c: Config) -> Result<u8, String> {
     production::run(c)
 }
 
+#[cfg(any(feature = "onnx", test))]
+#[derive(Debug, PartialEq, Eq)]
+enum ScanWorkerOutcome<T> {
+    Ok(T),
+    Err(String),
+    Panicked(String),
+}
+
+#[cfg(any(feature = "onnx", test))]
+fn format_panic_payload(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic payload".to_string()
+    }
+}
+
+#[cfg(any(feature = "onnx", test))]
+fn run_scan_workers<J, S, T, Init, Work, OnOutcome>(
+    queue: &[(usize, J)],
+    worker_count: usize,
+    is_cancelled: impl Fn() -> bool + Sync,
+    init_state: Init,
+    work: Work,
+    mut on_outcome: OnOutcome,
+) where
+    J: Sync,
+    T: Send,
+    Init: Fn() -> S + Sync,
+    Work: Fn(&mut S, usize, &J) -> Result<T, String> + Sync,
+    OnOutcome: FnMut(usize, ScanWorkerOutcome<T>),
+{
+    let workers = worker_count.min(queue.len());
+    if workers == 0 {
+        return;
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let tx = tx.clone();
+            let next = &next;
+            let is_cancelled = &is_cancelled;
+            let init_state = &init_state;
+            let work = &work;
+            scope.spawn(move || {
+                let mut state: Option<S> = None;
+                loop {
+                    if is_cancelled() {
+                        break;
+                    }
+                    let slot = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some((index, job)) = queue.get(slot) else {
+                        break;
+                    };
+                    let outcome =
+                        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            let worker_state = state.get_or_insert_with(init_state);
+                            work(worker_state, *index, job)
+                        })) {
+                            Ok(Ok(value)) => ScanWorkerOutcome::Ok(value),
+                            Ok(Err(error)) => ScanWorkerOutcome::Err(error),
+                            Err(payload) => {
+                                state = None;
+                                ScanWorkerOutcome::Panicked(format!(
+                                    "scan worker panicked: {}",
+                                    format_panic_payload(payload.as_ref())
+                                ))
+                            }
+                        };
+                    if tx.send((*index, outcome)).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(tx);
+        for (index, outcome) in rx {
+            on_outcome(index, outcome);
+        }
+    });
+}
+
 #[cfg(feature = "onnx")]
 mod production {
     use super::*;
@@ -29,10 +114,7 @@ mod production {
         collections::{BTreeMap, HashMap},
         fs,
         path::PathBuf,
-        sync::{
-            atomic::{AtomicUsize, Ordering},
-            mpsc,
-        },
+        sync::atomic::{AtomicUsize, Ordering},
         time::{Instant, SystemTime, UNIX_EPOCH},
     };
     #[derive(Clone, Default, Serialize, Deserialize)]
@@ -608,100 +690,130 @@ mod production {
                 },
             ));
         }
-        let next = AtomicUsize::new(0);
-        let (tx, rx) = mpsc::channel();
         // No unbounded future queue or shared mutable OCR session. At most min(jobs,
         // source_count) workers each own one reusable session per OCR language.
-        let scan_error = std::thread::scope(|scope| {
-            for _ in 0..jobs.min(queue.len()) {
-                let (tx, queue, next, settings, tools, cache_dir) =
-                    (tx.clone(), &queue, &next, &settings, &tools, &cache_dir);
-                let profile = c.profile;
-                let verbose = c.verbose;
-                let mode = c.ocr_provider;
-                scope.spawn(move || {
-                    let mut engines = HashMap::new();
-                    loop {
-                        if crate::cancellation::is_cancelled() {
-                            break;
-                        }
-                        let slot = next.fetch_add(1, Ordering::Relaxed);
-                        let Some((index, job)) = queue.get(slot) else {
-                            break;
-                        };
-                        let source_started = Instant::now();
-                        let mut provider = None;
-                        let result: Result<ScanResult, String> = (|| {
-                            let lang = if job.source.language.code() == "en" {
-                                "en"
-                            } else {
-                                "ch"
-                            };
-                            if !engines.contains_key(lang) {
-                                let init = Instant::now();
-                                let engine = settings.engine()?;
-                                engines.insert(lang, engine);
-                                if profile {
-                                    println!(
-                                        "PROFILE ocr_init={:.3}s lang={lang}",
-                                        init.elapsed().as_secs_f64()
-                                    );
-                                }
-                            }
-                            let scan_result=scan(job, tools, &engines[lang]);
-                            let info=engines[lang].provider_info();
-                            provider=Some(json!({"source_index":index + 1,"provider_mode":mode.code(),"provider_requested":crate::provider_name(info.requested),"provider_actual":crate::provider_name(info.provider),"device_id":info.device_id,"model_version":settings.manifest.model_version,"fallback_reason":info.fallback_reason.as_deref().map(|reason| crate::provider_diagnostics::redact(reason, &settings.model_dir)),"cache_hit":false}));
-                            let mut result=scan_result?;
-                            result.provider=provider.clone();
-                            Ok(result)
-                        })();
-                        let mut write_seconds = 0.0;
-                        let result = result.and_then(|mut r| {
-                            r.source_seconds = source_started.elapsed().as_secs_f64();
-                            if let (Some(dir), Some(key), Some(d)) =
-                                (cache_dir, &job.cache_key, &r.detections)
-                            {
-                                let t = Instant::now();
-                                persistent_cache::write(dir, key, &CachedScan{detections:d.clone(),provider:r.provider.clone()}).map_err(|e| e.to_string())?;
-                                write_seconds = t.elapsed().as_secs_f64();
-                            }
-                            Ok(r)
-                        });
-                        if verbose {
-                            if let Err(error) = &result {
-                                eprintln!(
-                                    "OCR mode={} requested={} actual={} device_id={} fallback={} cache_hit=false",
-                                    mode.code(),
-                                    crate::provider_name(settings.provider),
-                                    provider.as_ref().and_then(|p| p["provider_actual"].as_str()).unwrap_or("unknown"),
-                                    settings.device_id,
-                                    provider.as_ref().map(|p| p["fallback_reason"].as_str().unwrap_or("").to_owned()).unwrap_or_else(|| crate::provider_diagnostics::redact(error, &settings.model_dir)),
-                                );
-                            }
-                        }
-                        if tx.send((*index, result, write_seconds)).is_err() {
-                            break;
+        let mut scan_error = None;
+        let mut panicked_sources: Vec<(usize, Value)> = Vec::new();
+        let profile_enabled = c.profile;
+        let verbose_enabled = c.verbose;
+        let mode = c.ocr_provider;
+        run_scan_workers(
+            &queue,
+            jobs,
+            crate::cancellation::is_cancelled,
+            HashMap::<&'static str, _>::new,
+            |engines, index, job| {
+                let source_started = Instant::now();
+                let mut provider = None;
+                let result: Result<ScanResult, String> = (|| {
+                    let lang = if job.source.language.code() == "en" {
+                        "en"
+                    } else {
+                        "ch"
+                    };
+                    if !engines.contains_key(lang) {
+                        let init = Instant::now();
+                        let engine = settings.engine()?;
+                        engines.insert(lang, engine);
+                        if profile_enabled {
+                            println!(
+                                "PROFILE ocr_init={:.3}s lang={lang}",
+                                init.elapsed().as_secs_f64()
+                            );
                         }
                     }
+                    let scan_result = scan(job, &tools, &engines[lang]);
+                    let info = engines[lang].provider_info();
+                    provider = Some(
+                        json!({"source_index":index + 1,"provider_mode":mode.code(),"provider_requested":crate::provider_name(info.requested),"provider_actual":crate::provider_name(info.provider),"device_id":info.device_id,"model_version":settings.manifest.model_version,"fallback_reason":info.fallback_reason.as_deref().map(|reason| crate::provider_diagnostics::redact(reason, &settings.model_dir)),"cache_hit":false}),
+                    );
+                    let mut result = scan_result?;
+                    result.provider = provider.clone();
+                    Ok(result)
+                })();
+                let mut write_seconds = 0.0;
+                let result = result.and_then(|mut r| {
+                    r.source_seconds = source_started.elapsed().as_secs_f64();
+                    if let (Some(dir), Some(key), Some(d)) =
+                        (&cache_dir, &job.cache_key, &r.detections)
+                    {
+                        let t = Instant::now();
+                        persistent_cache::write(
+                            dir,
+                            key,
+                            &CachedScan {
+                                detections: d.clone(),
+                                provider: r.provider.clone(),
+                            },
+                        )
+                        .map_err(|e| e.to_string())?;
+                        write_seconds = t.elapsed().as_secs_f64();
+                    }
+                    Ok((r, write_seconds))
                 });
-            }
-            drop(tx);
-            let mut failure = None;
-            for (index, result, write) in rx {
-                cache_write_seconds += write;
-                match result {
-                    Ok(result) => results[index] = Some(result),
-                    Err(e) => {
-                        if failure.is_none() {
-                            failure = Some(e)
+                if verbose_enabled {
+                    if let Err(error) = &result {
+                        eprintln!(
+                            "OCR mode={} requested={} actual={} device_id={} fallback={} cache_hit=false",
+                            mode.code(),
+                            crate::provider_name(settings.provider),
+                            provider
+                                .as_ref()
+                                .and_then(|p| p["provider_actual"].as_str())
+                                .unwrap_or("unknown"),
+                            settings.device_id,
+                            provider
+                                .as_ref()
+                                .map(|p| p["fallback_reason"].as_str().unwrap_or("").to_owned())
+                                .unwrap_or_else(|| {
+                                    crate::provider_diagnostics::redact(error, &settings.model_dir)
+                                }),
+                        );
+                    }
+                }
+                result
+            },
+            |index, outcome| {
+                match outcome {
+                    ScanWorkerOutcome::Ok((result, write)) => {
+                        cache_write_seconds += write;
+                        results[index] = Some(result);
+                    }
+                    ScanWorkerOutcome::Err(e) => {
+                        if scan_error.is_none() {
+                            scan_error = Some(e);
                         }
+                    }
+                    ScanWorkerOutcome::Panicked(error) => {
+                        eprintln!(
+                            "WARN scan worker panicked on source {}: {}",
+                            index + 1,
+                            error
+                        );
+                        panicked_sources.push((
+                            index,
+                            json!({
+                                "source_index": index + 1,
+                                "source": inputs.sources[index].path.display().to_string(),
+                                "error": error,
+                            }),
+                        ));
+                        results[index] = Some(ScanResult {
+                            detections: None,
+                            error: Some(error),
+                            ..Default::default()
+                        });
                     }
                 }
                 completed += 1;
                 progress(completed, total, jobs);
-            }
-            failure
-        });
+            },
+        );
+        panicked_sources.sort_by_key(|(index, _)| *index);
+        let panicked_sources: Vec<Value> = panicked_sources
+            .into_iter()
+            .map(|(_, value)| value)
+            .collect();
         let active_ocr_workers = jobs.min(queue.len());
         phases.enter(Phase::Planning, started.elapsed().as_secs_f64());
         let mut telemetry_current = reports::ScanTelemetry::default();
@@ -1205,9 +1317,11 @@ mod production {
             "cache":{"enabled":cache_dir.is_some(),"directory":cache_dir.as_ref().map(|p|p.display().to_string()).unwrap_or_default(),"hits":cache_hits,"misses":cache_misses,"hit_rate":if cache_hits+cache_misses==0{0.0}else{reports::round3(cache_hits as f64/(cache_hits+cache_misses)as f64)}},
             "candidate_csv":candidate_output,"termination_reasons":termination,"ocr_providers":providers,
             "ocr_providers_current":providers.iter().filter(|p|p["cache_hit"] != true).collect::<Vec<_>>(),
-            "ocr_providers_cached_historical":providers.iter().filter(|p|p["cache_hit"] == true).collect::<Vec<_>>()
+            "ocr_providers_cached_historical":providers.iter().filter(|p|p["cache_hit"] == true).collect::<Vec<_>>(),
+            "scan_panic_count":panicked_sources.len(),
+            "scan_panics":panicked_sources
         });
-        let summary = json!({"source_count":total,"included_count":included,"skipped_count":skipped,"unreadable_count":unreadable,"dry_run":c.dry_run,"detector":"ocr","game_lang":c.game_lang.code(),"detected_game_langs":source_files::language_counts(&inputs),"min_event_sec":c.min_event_sec.max(0.0),"molotov_elim_before":c.molotov_elim_before.max(0.0),"ocr_unavailable_reason":"","output_dir":paths.directory,"merge":c.merge_enabled(inputs.single_file),"split_merge_by_target":c.split_targets(),"merge_outputs":merge_outputs,"merge_output":merge_outputs.first().and_then(|m|m.get("path")).cloned().unwrap_or(json!("")),"scan_mode":format!("{:?}",c.scan_mode).to_lowercase(),"full_scan":full_scan,"candidate_csv":candidates_path.as_ref().map(|p|p.display().to_string()).unwrap_or_default(),"candidate_events_csv":candidate_output,"profile":profile_path,"run_id":run_id,"cache_enabled":cache_dir.is_some(),"cache_hits":cache_hits,"cache_misses":cache_misses,"concat_list":merge_outputs.first().and_then(|m|m.get("concat_list")).cloned().unwrap_or(json!("")),"originals_dir":originals_dir,"originals_moved":originals_moved,"originals_failed":originals_failed,"csv":csv_path,"merge_duration_sec":reports::round3(merge_duration),"merge_size_mb":(merge_size*10.0).round_ties_even()/10.0,"methods":reports::counts(&records,"Method"),"detectors":reports::counts(&records,"Detector"),"encoders":encoders,"profile_total_sec":0.0});
+        let summary = json!({"source_count":total,"included_count":included,"skipped_count":skipped,"unreadable_count":unreadable,"scan_panic_count":panicked_sources.len(),"scan_panics":panicked_sources,"dry_run":c.dry_run,"detector":"ocr","game_lang":c.game_lang.code(),"detected_game_langs":source_files::language_counts(&inputs),"min_event_sec":c.min_event_sec.max(0.0),"molotov_elim_before":c.molotov_elim_before.max(0.0),"ocr_unavailable_reason":"","output_dir":paths.directory,"merge":c.merge_enabled(inputs.single_file),"split_merge_by_target":c.split_targets(),"merge_outputs":merge_outputs,"merge_output":merge_outputs.first().and_then(|m|m.get("path")).cloned().unwrap_or(json!("")),"scan_mode":format!("{:?}",c.scan_mode).to_lowercase(),"full_scan":full_scan,"candidate_csv":candidates_path.as_ref().map(|p|p.display().to_string()).unwrap_or_default(),"candidate_events_csv":candidate_output,"profile":profile_path,"run_id":run_id,"cache_enabled":cache_dir.is_some(),"cache_hits":cache_hits,"cache_misses":cache_misses,"concat_list":merge_outputs.first().and_then(|m|m.get("concat_list")).cloned().unwrap_or(json!("")),"originals_dir":originals_dir,"originals_moved":originals_moved,"originals_failed":originals_failed,"csv":csv_path,"merge_duration_sec":reports::round3(merge_duration),"merge_size_mb":(merge_size*10.0).round_ties_even()/10.0,"methods":reports::counts(&records,"Method"),"detectors":reports::counts(&records,"Detector"),"encoders":encoders,"profile_total_sec":0.0});
         let mut summary = summary;
         summary["ocr_providers"] = json!(providers);
         // Freeze once, after report preparation and CSV writes. Final timing
@@ -1231,5 +1345,94 @@ mod production {
             .map_err(|e| e.to_string())?;
         println!("SUMMARY {summary_text}");
         Ok(if included == 0 { 2 } else { 0 })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn format_panic_payload_handles_str_string_and_other() {
+        let s: Box<dyn std::any::Any + Send> = Box::new("onnxruntime boom");
+        assert_eq!(format_panic_payload(s.as_ref()), "onnxruntime boom");
+
+        let owned: Box<dyn std::any::Any + Send> = Box::new(String::from("owned panic"));
+        assert_eq!(format_panic_payload(owned.as_ref()), "owned panic");
+
+        let other: Box<dyn std::any::Any + Send> = Box::new(42usize);
+        assert_eq!(
+            format_panic_payload(other.as_ref()),
+            "unknown panic payload"
+        );
+    }
+
+    #[test]
+    fn panicking_scan_job_does_not_abort_remaining_sources() {
+        let queue = vec![
+            (0usize, "ok-0"),
+            (1usize, "panic-str"),
+            (2usize, "ok-2"),
+            (3usize, "panic-string"),
+            (4usize, "ok-4"),
+        ];
+        let mut outcomes = BTreeMap::new();
+        run_scan_workers(
+            &queue,
+            2,
+            || false,
+            || 0usize,
+            |state, _index, job| {
+                *state += 1;
+                match *job {
+                    "panic-str" => panic!("simulated ppocr crash"),
+                    "panic-string" => panic!("simulated crash on {}", job),
+                    other => Ok(format!("done:{other}")),
+                }
+            },
+            |index, outcome| {
+                outcomes.insert(index, outcome);
+            },
+        );
+
+        assert_eq!(outcomes.len(), 5);
+        assert_eq!(outcomes[&0], ScanWorkerOutcome::Ok("done:ok-0".into()));
+        assert_eq!(outcomes[&2], ScanWorkerOutcome::Ok("done:ok-2".into()));
+        assert_eq!(outcomes[&4], ScanWorkerOutcome::Ok("done:ok-4".into()));
+        assert_eq!(
+            outcomes[&1],
+            ScanWorkerOutcome::Panicked("scan worker panicked: simulated ppocr crash".into())
+        );
+        assert_eq!(
+            outcomes[&3],
+            ScanWorkerOutcome::Panicked(
+                "scan worker panicked: simulated crash on panic-string".into()
+            )
+        );
+    }
+
+    #[test]
+    fn panicking_worker_init_is_caught_and_recorded() {
+        let queue = vec![(0usize, "src-0"), (1usize, "src-1")];
+        let mut outcomes = BTreeMap::new();
+        run_scan_workers(
+            &queue,
+            1,
+            || false,
+            || -> usize { panic!("engine init exploded") },
+            |_state, _index, job| Ok(job.to_string()),
+            |index, outcome| {
+                outcomes.insert(index, outcome);
+            },
+        );
+
+        assert_eq!(outcomes.len(), 2);
+        for index in [0, 1] {
+            assert_eq!(
+                outcomes[&index],
+                ScanWorkerOutcome::Panicked("scan worker panicked: engine init exploded".into())
+            );
+        }
     }
 }
