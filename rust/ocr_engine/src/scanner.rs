@@ -671,7 +671,12 @@ impl<B: ScanBackend, R: EventRules> Scanner<'_, B, R> {
             if clean_only && self.panels.contains(&frame_key) {
                 return Ok(result);
             }
-            let frame = &self.frames.iter().find(|(k, _, _)| *k == frame_key).unwrap().1;
+            let frame = &self
+                .frames
+                .iter()
+                .find(|(k, _, _)| *k == frame_key)
+                .unwrap()
+                .1;
             if gate && self.config.brightness_gate && self.config.brightness_gate_mode != "none" {
                 let gate_started = self.backend.now();
                 let outcome = self.backend.gate(frame, self.config)?;
@@ -1268,7 +1273,11 @@ mod tests {
             })
         }
 
-        fn gate(&mut self, _frame: &Self::Frame, _config: &OcrConfig) -> Result<GateResult, String> {
+        fn gate(
+            &mut self,
+            _frame: &Self::Frame,
+            _config: &OcrConfig,
+        ) -> Result<GateResult, String> {
             Ok(GateResult {
                 passed: true,
                 reason: "ok".into(),
