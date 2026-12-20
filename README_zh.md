@@ -107,6 +107,7 @@ HDR PQ/HLG 默认在线性光空间进行色调映射，输出 SDR BT.709 H.264 
 | `--split-merge-by-target` | 关 | `--target both` 时按被击杀/击杀分别生成合并视频；默认关闭以保持混合输出兼容 |
 | `-y`, `--overwrite` | 关 | 覆盖输出目录 / 合并文件，而非生成唯一名称 |
 | `--verbose` | 关 | 打印启动配置和第三方 OCR 诊断；默认输出会抑制依赖库噪声 |
+| `--quiet` | 关 | 静默模式：隐藏 stdout 上的逐源 `INCLUDE`/`SKIP`/`PROFILE` 输出，仅保留 `PROGRESS` 与 `SUMMARY` |
 | `--profile` | 关 | 打印逐源耗时和最终阶段耗时；不加此参数也会写入 `profile.json` |
 | `--fast-path` | 关 | 启用 `adaptive` 采样（覆盖 `--sampling-mode`），并在未指定 `--cache-dir` 时默认启用 `<输入根目录>\.pubg_highlight_trim_cache` 持久化缓存；与 `--no-fast-path` 互斥 |
 | `--no-fast-path` | 关 | 强制使用 `fixed` 采样（覆盖 `--sampling-mode`），并彻底禁用持久化扫描缓存（即使同时指定了 `--cache-dir` 也会被忽略）；与 `--fast-path` 互斥 |

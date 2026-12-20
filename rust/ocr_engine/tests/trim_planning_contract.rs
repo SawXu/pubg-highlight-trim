@@ -1343,3 +1343,33 @@ fn adr0001_stdout_stderr_logging_contract() {
         );
     }
 }
+
+#[test]
+fn quiet_mode_emits_only_progress_and_summary() {
+    let f = Fixture::new(&["--quiet", "--profile", "--no-merge"]);
+    let out = f.command().output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let lines: Vec<&str> = stdout.lines().filter(|l| !l.trim().is_empty()).collect();
+    assert!(!lines.is_empty(), "expected PROGRESS and SUMMARY on stdout");
+    assert!(
+        lines.iter().any(|l| l.starts_with("PROGRESS ")),
+        "expected at least one PROGRESS line, got:\n{stdout}"
+    );
+    assert_eq!(
+        lines.iter().filter(|l| l.starts_with("SUMMARY ")).count(),
+        1,
+        "expected exactly one SUMMARY line, got:\n{stdout}"
+    );
+    for line in &lines {
+        assert!(
+            line.starts_with("PROGRESS ") || line.starts_with("SUMMARY "),
+            "unexpected stdout line under --quiet: {line}"
+        );
+    }
+}

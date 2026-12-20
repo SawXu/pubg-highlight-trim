@@ -11,6 +11,25 @@ pub fn run(c: Config) -> Result<u8, String> {
     production::run(c)
 }
 
+/// Write a single line to `writer`, treating `BrokenPipe` as a graceful no-op
+/// (`Ok(false)`) instead of panicking. Other I/O errors are returned as `Err`.
+pub(crate) fn write_line_to<W: std::io::Write>(
+    writer: &mut W,
+    line: &str,
+) -> std::io::Result<bool> {
+    match writeln!(writer, "{line}") {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Write a single line to stdout without panicking on `BrokenPipe`.
+pub fn write_stdout_line(line: &str) -> std::io::Result<bool> {
+    let mut out = std::io::stdout().lock();
+    write_line_to(&mut out, line)
+}
+
 #[cfg(any(feature = "onnx", test))]
 #[derive(Debug, PartialEq, Eq)]
 enum ScanWorkerOutcome<T> {
@@ -295,37 +314,38 @@ mod production {
         cache_write_seconds: f64,
     }
     fn progress(current: usize, total: usize, workers: usize) {
-        println!(
+        let _ = write_stdout_line(&format!(
             "PROGRESS {}",
             json!({"phase":"scan","current":current,"total":total,"workers":workers})
-        );
+        ));
     }
     /// Emit phase start: current=0, workers=N (N=0 means no work/phase skipped).
     fn progress_phase_start(phase: &str, total: usize, workers: usize) {
-        println!(
+        let _ = write_stdout_line(&format!(
             "PROGRESS {}",
             json!({"phase":phase,"event":"start","current":0,"total":total,"workers":workers})
-        );
+        ));
     }
     fn progress_phase_current(phase: &str, current: usize, total: usize, workers: usize) {
-        println!(
+        let _ = write_stdout_line(&format!(
             "PROGRESS {}",
             json!({"phase":phase,"current":current,"total":total,"workers":workers})
-        );
+        ));
     }
     fn progress_phase_done(phase: &str, total: usize, workers: usize) -> Result<(), String> {
         crate::cancellation::check()?;
-        println!(
+        write_stdout_line(&format!(
             "PROGRESS {}",
             json!({"phase":phase,"event":"done","current":total,"total":total,"workers":workers})
-        );
+        ))
+        .map_err(|e| e.to_string())?;
         Ok(())
     }
     fn progress_phase_skipped(phase: &str, reason: &str, planned: usize) {
-        println!(
+        let _ = write_stdout_line(&format!(
             "PROGRESS {}",
             json!({"phase":phase,"event":"skipped","current":0,"total":0,"workers":0,"reason":reason,"planned":planned})
-        );
+        ));
     }
     fn available_memory_gb() -> Option<f64> {
         #[cfg(windows)]
@@ -491,10 +511,10 @@ mod production {
         d: &Detection,
         t: Timing,
     ) {
-        if !c.profile {
+        if !c.profile || c.quiet {
             return;
         }
-        println!("PROFILE [{index:02}/{total}] {status} target={} probe={:.3}s detect={:.3}s ocr_predict={:.3}s ocr_frame={:.3}s samples={} coarse={} refine={} gate_skipped={} ocr_requests={} ocr_successes={} ocr_cache_hits={} ocr_skipped={} termination={} trim={:.3}s total={:.3}s | {}",if d.target.is_empty(){"-"}else{&d.target},t.probe,d.detect_seconds,d.ocr_seconds,d.ocr_frame_seconds,d.sampled_count,d.ocr_coarse_frames,d.ocr_refine_frames,d.ocr_gate_skipped_frames,d.ocr_requests,d.ocr_successes,d.ocr_cache_hits,d.ocr_skipped,if d.termination_reason.is_empty(){"-"}else{&d.termination_reason},t.trim,t.total,source.path.file_name().unwrap().to_string_lossy());
+        let _ = write_stdout_line(&format!("PROFILE [{index:02}/{total}] {status} target={} probe={:.3}s detect={:.3}s ocr_predict={:.3}s ocr_frame={:.3}s samples={} coarse={} refine={} gate_skipped={} ocr_requests={} ocr_successes={} ocr_cache_hits={} ocr_skipped={} termination={} trim={:.3}s total={:.3}s | {}",if d.target.is_empty(){"-"}else{&d.target},t.probe,d.detect_seconds,d.ocr_seconds,d.ocr_frame_seconds,d.sampled_count,d.ocr_coarse_frames,d.ocr_refine_frames,d.ocr_gate_skipped_frames,d.ocr_requests,d.ocr_successes,d.ocr_cache_hits,d.ocr_skipped,if d.termination_reason.is_empty(){"-"}else{&d.termination_reason},t.trim,t.total,source.path.file_name().unwrap().to_string_lossy()));
     }
     fn skip(
         c: &Config,
@@ -505,9 +525,12 @@ mod production {
         t: Timing,
         early: bool,
     ) {
+        if c.quiet {
+            return;
+        }
         let name = source.path.file_name().unwrap().to_string_lossy();
         if early {
-            println!(
+            let _ = write_stdout_line(&format!(
                 "[{index:02}/{total}] SKIP {} {}s < {:.3}s {} lang={} | {name}",
                 d.target,
                 if d.event_secs.is_empty() {
@@ -518,15 +541,15 @@ mod production {
                 c.min_event_sec.max(0.0),
                 d.method,
                 source.language.code()
-            )
+            ));
         } else {
-            println!(
+            let _ = write_stdout_line(&format!(
                 "[{index:02}/{total}] SKIP {} {} lang={} | {name} | {}",
                 d.target,
                 d.method,
                 source.language.code(),
                 d.text.chars().take(80).collect::<String>()
-            )
+            ));
         }
         profile_line(c, index, total, source, "SKIP", d, t)
     }
@@ -621,7 +644,7 @@ mod production {
         // source_count) workers each own one reusable session per OCR language.
         let mut scan_error = None;
         let mut panicked_sources: Vec<(usize, Value)> = Vec::new();
-        let profile_enabled = c.profile;
+        let profile_enabled = c.profile && !c.quiet;
         let verbose_enabled = c.verbose;
         let mode = c.ocr_provider;
         run_scan_workers(
@@ -720,10 +743,10 @@ mod production {
                         let engine = settings.engine()?;
                         engines.insert(lang, engine);
                         if profile_enabled {
-                            println!(
+                            let _ = write_stdout_line(&format!(
                                 "PROFILE ocr_init={:.3}s lang={lang}",
                                 init.elapsed().as_secs_f64()
-                            );
+                            ));
                         }
                     }
                     let scan_result = scan(job, &tools, &engines[lang]);
@@ -1084,8 +1107,11 @@ mod production {
                     0.0
                 };
                 let name = source.path.file_name().unwrap().to_string_lossy();
-                if source.force_full_scan && !full_scan {
-                    println!("[{index:02}/{total}] full_scan=true multi-kill-source | {name}")
+                if !c.quiet && source.force_full_scan && !full_scan {
+                    write_stdout_line(&format!(
+                        "[{index:02}/{total}] full_scan=true multi-kill-source | {name}"
+                    ))
+                    .map_err(|e| e.to_string())?;
                 }
                 let Some(detections) = result.detections else {
                     let reason = result
@@ -1094,16 +1120,19 @@ mod production {
                         .split_whitespace()
                         .collect::<Vec<_>>()
                         .join(" ");
-                    println!(
-                        "[{index:02}/{total}] SKIP {} video-unreadable lang={} | {name}{}",
-                        c.target.code(),
-                        source.language.code(),
-                        if c.verbose && !reason.is_empty() {
-                            format!(" | {reason}")
-                        } else {
-                            String::new()
-                        }
-                    );
+                    if !c.quiet {
+                        write_stdout_line(&format!(
+                            "[{index:02}/{total}] SKIP {} video-unreadable lang={} | {name}{}",
+                            c.target.code(),
+                            source.language.code(),
+                            if c.verbose && !reason.is_empty() {
+                                format!(" | {reason}")
+                            } else {
+                                String::new()
+                            }
+                        ))
+                        .map_err(|e| e.to_string())?;
+                    }
                     let mut row = reports::blank_record(
                         index,
                         &source.path,
@@ -1210,19 +1239,22 @@ mod production {
                         trim: trim_seconds,
                         total: scan_cost + source_started.elapsed().as_secs_f64(),
                     };
-                    println!(
-                        "[{index:02}/{total}] INCLUDE {} {}s {:.3}-{:.3} {} lang={} | {name}",
-                        d.target,
-                        if d.event_secs.is_empty() {
-                            format!("{:.3}", d.event_sec.unwrap_or(0.0))
-                        } else {
-                            d.event_secs.clone()
-                        },
-                        plan.start_sec,
-                        plan.end_sec,
-                        d.method,
-                        source.language.code()
-                    );
+                    if !c.quiet {
+                        write_stdout_line(&format!(
+                            "[{index:02}/{total}] INCLUDE {} {}s {:.3}-{:.3} {} lang={} | {name}",
+                            d.target,
+                            if d.event_secs.is_empty() {
+                                format!("{:.3}", d.event_sec.unwrap_or(0.0))
+                            } else {
+                                d.event_secs.clone()
+                            },
+                            plan.start_sec,
+                            plan.end_sec,
+                            d.method,
+                            source.language.code()
+                        ))
+                        .map_err(|e| e.to_string())?;
+                    }
                     profile_line(&c, index, total, source, "INCLUDE", d, t);
                     records.push(reports::included_record(
                         index,
@@ -1405,11 +1437,12 @@ mod production {
             return Err(err);
         }
         reports::write_json(&profile_path, &profile).map_err(|e| e.to_string())?;
-        if c.profile {
-            println!(
+        if c.profile && !c.quiet {
+            write_stdout_line(&format!(
                 "PROFILE {}",
                 json!({"run_id":run_id,"stages":profile["stages"]})
-            );
+            ))
+            .map_err(|e| e.to_string())?;
         }
         let summary_text = reports::encode_summary(
             &summary,
@@ -1419,7 +1452,7 @@ mod production {
         .map_err(|e| e.to_string())?;
         reports::write_text(&paths.directory.join("summary.json"), &summary_text)
             .map_err(|e| e.to_string())?;
-        println!("SUMMARY {summary_text}");
+        write_stdout_line(&format!("SUMMARY {summary_text}")).map_err(|e| e.to_string())?;
         if let Some(backup) = &backup_dir {
             if let Err(e) = fs::remove_dir_all(backup) {
                 eprintln!(
@@ -1494,6 +1527,30 @@ mod tests {
                 "scan worker panicked: simulated crash on panic-string".into()
             )
         );
+    }
+
+    #[test]
+    fn write_line_to_handles_success_broken_pipe_and_other_errors() {
+        struct FailingWriter(std::io::ErrorKind);
+        impl std::io::Write for FailingWriter {
+            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(self.0, "simulated write error"))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut buf = Vec::new();
+        assert!(write_line_to(&mut buf, "SUMMARY {}").unwrap());
+        assert_eq!(String::from_utf8(buf).unwrap(), "SUMMARY {}\n");
+
+        let mut broken = FailingWriter(std::io::ErrorKind::BrokenPipe);
+        assert!(!write_line_to(&mut broken, "PROGRESS {}").unwrap());
+
+        let mut other = FailingWriter(std::io::ErrorKind::PermissionDenied);
+        let err = write_line_to(&mut other, "PROGRESS {}").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
     }
 
     #[test]

@@ -390,6 +390,9 @@ pub struct Config {
     /// Print detailed configuration, per-file scan logs, and ffmpeg diagnostics.
     #[arg(long, help_heading = "Diagnostics")]
     pub verbose: bool,
+    /// Suppress per-source INCLUDE/SKIP/PROFILE lines on stdout, keeping only PROGRESS and SUMMARY.
+    #[arg(long, help_heading = "Diagnostics")]
+    pub quiet: bool,
     /// Emit per-stage and per-file timing breakdowns to stdout.
     #[arg(long, help_heading = "Diagnostics")]
     pub profile: bool,
