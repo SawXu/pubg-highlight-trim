@@ -1240,3 +1240,107 @@ fn overwrite_success_removes_previous_output_backup() {
     assert!(summary.get("partial").is_none());
     assert!(!f.root.join("out.old").exists());
 }
+
+fn is_contract_stdout_line(line: &str, allow_profile: bool) -> bool {
+    if line.starts_with("PROGRESS ") || line.starts_with("SUMMARY ") {
+        return true;
+    }
+    if allow_profile && line.starts_with("PROFILE ") {
+        return true;
+    }
+    if let Some(rest) = line.strip_prefix('[') {
+        if let Some((counter, tail)) = rest.split_once("] ") {
+            if let Some((cur, tot)) = counter.split_once('/') {
+                if !cur.is_empty()
+                    && !tot.is_empty()
+                    && cur.bytes().all(|b| b.is_ascii_digit())
+                    && tot.bytes().all(|b| b.is_ascii_digit())
+                    && (tail.starts_with("INCLUDE ") || tail.starts_with("SKIP "))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+#[test]
+fn adr0001_stdout_stderr_logging_contract() {
+    // 1. Default run: stdout has only ADR 0001 lifecycle prefixes, stderr is empty.
+    let f = Fixture::new(&["--merge"]);
+    let out = f.command().output().unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "default run failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.trim().is_empty(),
+        "default run must keep stderr empty, got: {stderr}"
+    );
+    for line in stdout.lines().filter(|l| !l.is_empty()) {
+        assert!(
+            is_contract_stdout_line(line, false),
+            "default stdout line violates ADR 0001 contract: {line}"
+        );
+    }
+
+    // 2. --verbose + --move-originals: startup settings and ARCHIVE lines go to stderr,
+    //    never polluting stdout.
+    let f = Fixture::new(&["--merge", "--verbose", "--move-originals"]);
+    let out = f.command().output().unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "verbose run failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    for line in stdout.lines().filter(|l| !l.is_empty()) {
+        assert!(
+            is_contract_stdout_line(line, false),
+            "verbose stdout line violates ADR 0001 contract: {line}"
+        );
+    }
+    assert!(
+        stderr.contains("windows_only=true")
+            && stderr.contains("sources=")
+            && stderr.contains("ffmpeg="),
+        "verbose startup settings must be written to stderr, got: {stderr}"
+    );
+    assert!(
+        stderr.contains("ARCHIVE "),
+        "ARCHIVE lines must be written to stderr, got: {stderr}"
+    );
+
+    // 3. --profile without --verbose: emits PROFILE lines on stdout and keeps stderr empty.
+    let f = Fixture::new(&["--merge", "--profile"]);
+    let out = f.command().output().unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "profile run failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.trim().is_empty(),
+        "--profile without --verbose must not emit startup diagnostics to stderr, got: {stderr}"
+    );
+    assert!(
+        stdout.lines().any(|l| l.starts_with("PROFILE ")),
+        "--profile must emit PROFILE lines on stdout"
+    );
+    for line in stdout.lines().filter(|l| !l.is_empty()) {
+        assert!(
+            is_contract_stdout_line(line, true),
+            "profile stdout line violates ADR 0001 contract: {line}"
+        );
+    }
+}
