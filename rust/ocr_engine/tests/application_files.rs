@@ -317,3 +317,31 @@ fn dry_run_with_overwrite_never_deletes_existing_output_directory() {
     assert_eq!(fs::read(&existing_file).unwrap(), b"original fixture");
     assert!(paths.directory.is_dir());
 }
+#[test]
+fn overwrite_prepare_renames_existing_directory_to_unique_backup() {
+    let t = Temp::new();
+    let src = t.file("source.mp4");
+    let existing_file = t.file("output/previous_report.csv");
+    let existing_dir = existing_file.parent().unwrap();
+    // Pre-existing .old directory must not be clobbered.
+    let pre_existing_old = t.file("output.old/older_report.csv");
+    let c = config(&[
+        src.to_str().unwrap(),
+        "-y",
+        "-o",
+        existing_dir.to_str().unwrap(),
+    ]);
+    let inputs = select(&c).unwrap();
+    let paths = OutputPaths::plan(&c, &inputs).unwrap();
+    let backup = paths
+        .prepare(&c, &inputs)
+        .unwrap()
+        .expect("overwrite of existing dir should return backup path");
+    assert!(paths.directory.is_dir());
+    assert!(!existing_file.exists());
+    assert_eq!(
+        fs::read(backup.join("previous_report.csv")).unwrap(),
+        b"original fixture"
+    );
+    assert_eq!(fs::read(&pre_existing_old).unwrap(), b"original fixture");
+}

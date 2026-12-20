@@ -99,6 +99,10 @@ fn media() -> &'static PathBuf {
                         if !root.join("collided").exists() { fs::write(path, b"external-owner").unwrap(); fs::write(root.join("collided"), b"").unwrap(); }
                     }
                     if std::env::var_os("FAIL_ENCODE").is_some() { std::process::exit(7); }
+                    if std::env::var_os("FAIL_AFTER_FIRST").is_some() {
+                        let count = fs::read_to_string(root.join("encode.log")).unwrap_or_default().lines().count();
+                        if count >= 2 { std::process::exit(7); }
+                    }
                 }
                 if !a.iter().any(|v|v=="concat") && std::env::var_os("CONTROLLED_TRIM").is_some() {
                     use std::time::{Duration, Instant};
@@ -399,7 +403,15 @@ fn strict_output_validation_failure_never_publishes_merges_or_archives() {
         }
     }
     assert_eq!(fs::read_dir(f.root.join("out/clips")).unwrap().count(), 0);
-    assert!(!f.root.join("out/profile.json").exists());
+    let profile: Value =
+        serde_json::from_slice(&fs::read(f.root.join("out/profile.json")).unwrap()).unwrap();
+    assert_eq!(profile["partial"], true);
+    assert!(!profile["failure_reason"].as_str().unwrap_or("").is_empty());
+    let summary: Value =
+        serde_json::from_slice(&fs::read(f.root.join("out/summary.json")).unwrap()).unwrap();
+    assert_eq!(summary["partial"], true);
+    assert!(!summary["failure_reason"].as_str().unwrap_or("").is_empty());
+    assert!(f.root.join("out/检测与裁剪记录.csv").is_file());
     assert!(f.root.join("a.mp4").exists());
     assert!(f.root.join("b.mp4").exists());
 }
@@ -1000,7 +1012,15 @@ fn assert_failed_parallel_inputs_are_safe(f: &Fixture) {
         "all unpublished staging and later completed outputs must be removed"
     );
     assert!(!f.root.join("out/originals").exists());
-    assert!(!f.root.join("out/profile.json").exists());
+    let profile: Value =
+        serde_json::from_slice(&fs::read(f.root.join("out/profile.json")).unwrap()).unwrap();
+    assert_eq!(profile["partial"], true);
+    assert!(!profile["failure_reason"].as_str().unwrap_or("").is_empty());
+    let summary: Value =
+        serde_json::from_slice(&fs::read(f.root.join("out/summary.json")).unwrap()).unwrap();
+    assert_eq!(summary["partial"], true);
+    assert!(!summary["failure_reason"].as_str().unwrap_or("").is_empty());
+    assert!(f.root.join("out/检测与裁剪记录.csv").is_file());
     assert_eq!(fs::read(f.root.join("a.mp4")).unwrap(), b"original-a");
     assert_eq!(fs::read(f.root.join("b.mp4")).unwrap(), b"original-b");
 }
@@ -1158,4 +1178,65 @@ fn encode_failure_cleans_staging_and_never_merges_or_archives() {
     assert!(!f.root.join("out/originals").exists());
     assert_eq!(fs::read(f.root.join("a.mp4")).unwrap(), b"original-a");
     assert_eq!(fs::read(f.root.join("b.mp4")).unwrap(), b"original-b");
+}
+
+#[test]
+fn trim_failure_writes_partial_reports_with_completed_records_and_preserves_overwrite_backup() {
+    let f = Fixture::new(&["-y"]);
+    let out_dir = f.root.join("out");
+    fs::create_dir_all(&out_dir).unwrap();
+    fs::write(out_dir.join("previous_report.csv"), b"previous-run-data").unwrap();
+
+    let out = f.command().env("FAIL_AFTER_FIRST", "1").output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+
+    let summary: Value =
+        serde_json::from_slice(&fs::read(out_dir.join("summary.json")).unwrap()).unwrap();
+    assert_eq!(summary["partial"], true);
+    assert!(!summary["failure_reason"].as_str().unwrap_or("").is_empty());
+    assert_eq!(summary["included_count"], 1);
+
+    let profile: Value =
+        serde_json::from_slice(&fs::read(out_dir.join("profile.json")).unwrap()).unwrap();
+    assert_eq!(profile["partial"], true);
+    assert!(!profile["failure_reason"].as_str().unwrap_or("").is_empty());
+
+    let csv_text = fs::read_to_string(out_dir.join("检测与裁剪记录.csv")).unwrap();
+    assert!(csv_text.contains("included"));
+    assert!(csv_text.contains("a.mp4"));
+
+    let backup_dir = f.root.join("out.old");
+    assert!(
+        backup_dir.is_dir(),
+        "expected previous output backup at out.old"
+    );
+    assert_eq!(
+        fs::read(backup_dir.join("previous_report.csv")).unwrap(),
+        b"previous-run-data"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("out.old"),
+        "stderr should report backup path: {stderr}"
+    );
+}
+
+#[test]
+fn overwrite_success_removes_previous_output_backup() {
+    let f = Fixture::new(&["-y"]);
+    let out_dir = f.root.join("out");
+    fs::create_dir_all(&out_dir).unwrap();
+    fs::write(out_dir.join("previous_report.csv"), b"previous-run-data").unwrap();
+
+    let out = f.command().output().unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let summary: Value =
+        serde_json::from_slice(&fs::read(out_dir.join("summary.json")).unwrap()).unwrap();
+    assert!(summary.get("partial").is_none());
+    assert!(!f.root.join("out.old").exists());
 }

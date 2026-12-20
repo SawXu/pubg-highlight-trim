@@ -861,440 +861,453 @@ mod production {
         }
         crate::cancellation::check()?;
         // Never destroy old output merely because a model or scanning backend failed.
-        paths.prepare(&c, &inputs).map_err(|e| e.to_string())?;
+        let backup_dir = paths.prepare(&c, &inputs).map_err(|e| e.to_string())?;
         let mut records = Vec::<Record>::new();
         let mut clips = Vec::new();
         let mut targets: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
         let mut archived = Vec::new();
         let mut encoders = BTreeMap::<String, usize>::new();
-        let input_files = inputs
-            .sources
-            .iter()
-            .map(|s| s.path.clone())
-            .collect::<Vec<_>>();
-        // Prepare every source before emitting any trim: a later recording may
-        // contain more of the requested context. Keep per-source planning order.
-        let configs = inputs
-            .sources
-            .iter()
-            .map(|source| PlanningConfig {
-                seconds_before: c.before,
-                seconds_after: c.after,
-                min_event_sec: Some(c.min_event_sec),
-                molotov_elim_before: Some(c.molotov_elim_before),
-                game_lang: source.language.code().into(),
-                split_targets: c.split_targets(),
-            })
-            .collect::<Vec<_>>();
-        let mut early_skips = Vec::new();
-        let mut prepared = Vec::new();
-        for (index, source) in inputs.sources.iter().enumerate() {
-            let result = results[index]
-                .as_mut()
-                .ok_or("worker did not return a scan result")?;
-            let (kept, skipped) = match result.detections.as_ref() {
-                Some(d) if !(d.len() == 1 && d[0].event_sec.is_none()) => {
-                    planning::prepare_detections(d.clone(), &configs[index])
-                }
-                _ => (Vec::new(), Vec::new()),
-            };
-            prepared.push((source.path.clone(), kept));
-            early_skips.push(skipped);
-        }
-        phases.enter(Phase::Dedupe, started.elapsed().as_secs_f64());
-        let dedupe_candidates: usize = prepared
-            .iter()
-            .flat_map(|(_, ds)| ds.iter())
-            .filter(|d| d.event_sec.is_some() && !d.event_key.is_empty())
-            .count();
-        let dedupe_workers = if dedupe_candidates > 0 { 1 } else { 0 };
-        progress_phase_start("dedupe", dedupe_candidates, dedupe_workers);
-        let (duplicates, dedupe_work) = crate::dedupe::cross_source_duplicates_profiled(
-            &prepared,
-            &mut |path| {
-                crate::media::FfmpegFrameSource::open(path, &tools, None)
-                    .map(|source| Box::new(source) as Box<dyn crate::dedupe::VerificationFrames>)
-                    .map_err(|e| e.to_string())
-            },
-            Some(&|current: usize, total: usize| {
-                // Guard: do not emit false done after cancellation.
-                if !crate::cancellation::is_cancelled() {
-                    progress_phase_current("dedupe", current, total, dedupe_workers);
-                }
-            }),
-        );
-        progress_phase_done("dedupe", dedupe_candidates, dedupe_workers)?;
-        phases.enter(Phase::Planning, started.elapsed().as_secs_f64());
-        // Final grouping, sequence numbers and destinations are fixed for the
-        // whole run before any encoding. Keep source and per-source plan order.
-        let mut duplicate_skips = vec![Vec::new(); total];
-        let mut planned = Vec::new();
-        let mut sequence = 0;
-        for (source_index, source) in inputs.sources.iter().enumerate() {
-            crate::cancellation::check()?;
-            let mut retained = Vec::new();
-            for (position, mut d) in std::mem::take(&mut prepared[source_index].1)
-                .into_iter()
-                .enumerate()
-            {
-                if duplicates.contains(&(source_index, position)) {
-                    d.method = "skipped-cross-source-duplicate".into();
-                    duplicate_skips[source_index].push(d);
-                } else {
-                    retained.push(d);
-                }
-            }
-            let mut tasks = Vec::new();
-            for clip in planning::plan_prepared(retained, &configs[source_index]) {
-                sequence += 1;
-                let d = &clip.detection;
-                let output = if c.dry_run {
-                    None
-                } else {
-                    let suffix = if matches!(d.event_count.as_str(), "" | "0" | "1") {
-                        String::new()
-                    } else {
-                        format!("x{}", d.event_count)
-                    };
-                    let target = if d.target.is_empty() {
-                        "event"
-                    } else {
-                        &d.target
-                    };
-                    let name = source.path.file_name().unwrap().to_string_lossy();
-                    Some(
-                        crate::output_files::unique_path(
-                            &paths
-                                .directory
-                                .join("clips")
-                                .join(format!("{sequence:03}_{target}{suffix}_{name}")),
-                        )
-                        .map_err(|e| e.to_string())?,
-                    )
-                };
-                tasks.push(PlannedTrim {
-                    sequence,
-                    clip,
-                    output,
-                });
-            }
-            planned.push(tasks);
-        }
-        phases.enter(Phase::Trim, started.elapsed().as_secs_f64());
-        let trim_total_clips: usize = planned.iter().map(|tasks| tasks.len()).sum();
-        let trim_workers = if trim_total_clips > 0 && !c.dry_run {
-            if c.trim_jobs == "2" {
-                2.min(trim_total_clips)
-            } else {
-                1
-            }
-        } else {
-            0
-        };
-        if c.dry_run {
-            progress_phase_skipped("trim", "dry-run", trim_total_clips);
-        } else {
-            progress_phase_start("trim", trim_total_clips, trim_workers);
-        }
-        let mut trim_completed_clips: usize = 0;
-        let mut trim_encoder =
-            crate::media::TrimEncoder::new(&tools).with_preserve_hdr(c.preserve_hdr);
-        if trim_workers > 0 {
-            trim_encoder
-                .ensure_capability()
-                .map_err(|e| e.to_string())?;
-        }
-        let trim_jobs = planned
-            .iter()
-            .zip(&inputs.sources)
-            .flat_map(|(tasks, source)| {
-                tasks.iter().filter_map(move |task| {
-                    task.output.as_ref().map(|output| {
-                        (
-                            source.path.clone(),
-                            output.clone(),
-                            task.clip.start_sec,
-                            task.clip.end_sec - task.clip.start_sec,
-                        )
-                    })
-                })
-            });
-        let mut trim_queue = TrimQueue {
-            jobs: trim_jobs,
-            pending: Default::default(),
-            encoder: trim_encoder.clone(),
-            tools: tools.clone(),
-            inputs: std::sync::Arc::new(input_files.clone()),
-            stop: Default::default(),
-            failure: Default::default(),
-        };
-        for _ in 0..trim_workers {
-            trim_queue.submit()?;
-        }
         let mut trim_tasks = Vec::new();
         let (mut encode_sum, mut output_probe_sum, mut publication_sum, mut task_total_sum) =
             (0.0, 0.0, 0.0, 0.0);
-        // Workers may finish out of order; publication and all downstream
-        // consumers follow the already fixed planning sequence.
-        for (index, source) in inputs.sources.iter().enumerate() {
-            crate::cancellation::check()?;
-            let index = index + 1;
-            let result = results[index - 1]
-                .take()
-                .ok_or("worker did not return a scan result")?;
-            let source_started = Instant::now();
-            let scan_cost = if jobs == 1 {
-                result.source_seconds
-            } else {
-                0.0
-            };
-            let name = source.path.file_name().unwrap().to_string_lossy();
-            if source.force_full_scan && !full_scan {
-                println!("[{index:02}/{total}] full_scan=true multi-kill-source | {name}")
-            }
-            let Some(detections) = result.detections else {
-                let reason = result
-                    .error
-                    .unwrap_or_default()
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                println!(
-                    "[{index:02}/{total}] SKIP {} video-unreadable lang={} | {name}{}",
-                    c.target.code(),
-                    source.language.code(),
-                    if c.verbose && !reason.is_empty() {
-                        format!(" | {reason}")
-                    } else {
-                        String::new()
+        let mut dedupe_work = Value::Null;
+        let mut trim_workers: usize = 0;
+        let mut trim_encoder =
+            crate::media::TrimEncoder::new(&tools).with_preserve_hdr(c.preserve_hdr);
+        let mut merge_outputs = Vec::new();
+        let (mut merge_duration, mut merge_size) = (0.0, 0.0);
+        let (mut originals_dir, mut originals_moved, mut originals_failed) = (String::new(), 0, 0);
+        let run_result: Result<(), String> = (|| {
+            let input_files = inputs
+                .sources
+                .iter()
+                .map(|s| s.path.clone())
+                .collect::<Vec<_>>();
+            // Prepare every source before emitting any trim: a later recording may
+            // contain more of the requested context. Keep per-source planning order.
+            let configs = inputs
+                .sources
+                .iter()
+                .map(|source| PlanningConfig {
+                    seconds_before: c.before,
+                    seconds_after: c.after,
+                    min_event_sec: Some(c.min_event_sec),
+                    molotov_elim_before: Some(c.molotov_elim_before),
+                    game_lang: source.language.code().into(),
+                    split_targets: c.split_targets(),
+                })
+                .collect::<Vec<_>>();
+            let mut early_skips = Vec::new();
+            let mut prepared = Vec::new();
+            for (index, source) in inputs.sources.iter().enumerate() {
+                let result = results[index]
+                    .as_mut()
+                    .ok_or("worker did not return a scan result")?;
+                let (kept, skipped) = match result.detections.as_ref() {
+                    Some(d) if !(d.len() == 1 && d[0].event_sec.is_none()) => {
+                        planning::prepare_detections(d.clone(), &configs[index])
                     }
-                );
-                let mut row = reports::blank_record(
-                    index,
-                    &source.path,
-                    result.duration,
-                    "unreadable",
-                    "video-unreadable",
-                    "ocr",
-                );
-                row.insert(
-                    "ProbeSeconds".into(),
-                    format!("{:.3}", result.probe_seconds),
-                );
-                row.insert(
-                    "TotalSeconds".into(),
-                    format!("{:.3}", scan_cost + source_started.elapsed().as_secs_f64()),
-                );
-                records.push(row);
-                continue;
-            };
-            if detections.len() == 1 && detections[0].event_sec.is_none() {
-                let d = &detections[0];
-                let timing = Timing {
-                    probe: result.probe_seconds,
-                    trim: 0.0,
-                    total: scan_cost + source_started.elapsed().as_secs_f64(),
+                    _ => (Vec::new(), Vec::new()),
                 };
-                skip(&c, index, total, source, d, timing, false);
-                records.push(reports::skipped_record(index, &source.path, d, timing));
-                continue;
+                prepared.push((source.path.clone(), kept));
+                early_skips.push(skipped);
             }
-            for d in std::mem::take(&mut early_skips[index - 1]) {
-                let timing = Timing {
-                    probe: result.probe_seconds,
-                    trim: 0.0,
-                    total: scan_cost + source_started.elapsed().as_secs_f64(),
-                };
-                skip(&c, index, total, source, &d, timing, true);
-                records.push(reports::skipped_record(index, &source.path, &d, timing));
-            }
-            for d in std::mem::take(&mut duplicate_skips[index - 1]) {
-                let timing = Timing {
-                    probe: result.probe_seconds,
-                    trim: 0.0,
-                    total: scan_cost + source_started.elapsed().as_secs_f64(),
-                };
-                skip(&c, index, total, source, &d, timing, false);
-                records.push(reports::skipped_record(index, &source.path, &d, timing));
-            }
-            let mut produced = false;
-            for task in &planned[index - 1] {
+            phases.enter(Phase::Dedupe, started.elapsed().as_secs_f64());
+            let dedupe_candidates: usize = prepared
+                .iter()
+                .flat_map(|(_, ds)| ds.iter())
+                .filter(|d| d.event_sec.is_some() && !d.event_key.is_empty())
+                .count();
+            let dedupe_workers = if dedupe_candidates > 0 { 1 } else { 0 };
+            progress_phase_start("dedupe", dedupe_candidates, dedupe_workers);
+            let (duplicates, work) = crate::dedupe::cross_source_duplicates_profiled(
+                &prepared,
+                &mut |path| {
+                    crate::media::FfmpegFrameSource::open(path, &tools, None)
+                        .map(|source| {
+                            Box::new(source) as Box<dyn crate::dedupe::VerificationFrames>
+                        })
+                        .map_err(|e| e.to_string())
+                },
+                Some(&|current: usize, total: usize| {
+                    // Guard: do not emit false done after cancellation.
+                    if !crate::cancellation::is_cancelled() {
+                        progress_phase_current("dedupe", current, total, dedupe_workers);
+                    }
+                }),
+            );
+            dedupe_work = json!(work);
+            progress_phase_done("dedupe", dedupe_candidates, dedupe_workers)?;
+            phases.enter(Phase::Planning, started.elapsed().as_secs_f64());
+            // Final grouping, sequence numbers and destinations are fixed for the
+            // whole run before any encoding. Keep source and per-source plan order.
+            let mut duplicate_skips = vec![Vec::new(); total];
+            let mut planned = Vec::new();
+            let mut sequence = 0;
+            for (source_index, source) in inputs.sources.iter().enumerate() {
                 crate::cancellation::check()?;
-                let plan = &task.clip;
-                let d = &plan.detection;
-                let mut encoder = String::new();
-                let mut output = String::new();
-                let mut trim_seconds = 0.0;
-                if let Some(path) = &task.output {
-                    debug_assert_eq!(task.sequence, clips.len() + 1);
-                    let encoded = trim_queue.next()?;
+                let mut retained = Vec::new();
+                for (position, mut d) in std::mem::take(&mut prepared[source_index].1)
+                    .into_iter()
+                    .enumerate()
+                {
+                    if duplicates.contains(&(source_index, position)) {
+                        d.method = "skipped-cross-source-duplicate".into();
+                        duplicate_skips[source_index].push(d);
+                    } else {
+                        retained.push(d);
+                    }
+                }
+                let mut tasks = Vec::new();
+                for clip in planning::plan_prepared(retained, &configs[source_index]) {
+                    sequence += 1;
+                    let d = &clip.detection;
+                    let output = if c.dry_run {
+                        None
+                    } else {
+                        let suffix = if matches!(d.event_count.as_str(), "" | "0" | "1") {
+                            String::new()
+                        } else {
+                            format!("x{}", d.event_count)
+                        };
+                        let target = if d.target.is_empty() {
+                            "event"
+                        } else {
+                            &d.target
+                        };
+                        let name = source.path.file_name().unwrap().to_string_lossy();
+                        Some(
+                            crate::output_files::unique_path(
+                                &paths
+                                    .directory
+                                    .join("clips")
+                                    .join(format!("{sequence:03}_{target}{suffix}_{name}")),
+                            )
+                            .map_err(|e| e.to_string())?,
+                        )
+                    };
+                    tasks.push(PlannedTrim {
+                        sequence,
+                        clip,
+                        output,
+                    });
+                }
+                planned.push(tasks);
+            }
+            phases.enter(Phase::Trim, started.elapsed().as_secs_f64());
+            let trim_total_clips: usize = planned.iter().map(|tasks| tasks.len()).sum();
+            trim_workers = if trim_total_clips > 0 && !c.dry_run {
+                if c.trim_jobs == "2" {
+                    2.min(trim_total_clips)
+                } else {
+                    1
+                }
+            } else {
+                0
+            };
+            if c.dry_run {
+                progress_phase_skipped("trim", "dry-run", trim_total_clips);
+            } else {
+                progress_phase_start("trim", trim_total_clips, trim_workers);
+            }
+            let mut trim_completed_clips: usize = 0;
+            if trim_workers > 0 {
+                trim_encoder
+                    .ensure_capability()
+                    .map_err(|e| e.to_string())?;
+            }
+            let trim_jobs = planned
+                .iter()
+                .zip(&inputs.sources)
+                .flat_map(|(tasks, source)| {
+                    tasks.iter().filter_map(move |task| {
+                        task.output.as_ref().map(|output| {
+                            (
+                                source.path.clone(),
+                                output.clone(),
+                                task.clip.start_sec,
+                                task.clip.end_sec - task.clip.start_sec,
+                            )
+                        })
+                    })
+                });
+            let mut trim_queue = TrimQueue {
+                jobs: trim_jobs,
+                pending: Default::default(),
+                encoder: trim_encoder.clone(),
+                tools: tools.clone(),
+                inputs: std::sync::Arc::new(input_files.clone()),
+                stop: Default::default(),
+                failure: Default::default(),
+            };
+            for _ in 0..trim_workers {
+                trim_queue.submit()?;
+            }
+            // Workers may finish out of order; publication and all downstream
+            // consumers follow the already fixed planning sequence.
+            for (index, source) in inputs.sources.iter().enumerate() {
+                crate::cancellation::check()?;
+                let index = index + 1;
+                let result = results[index - 1]
+                    .take()
+                    .ok_or("worker did not return a scan result")?;
+                let source_started = Instant::now();
+                let scan_cost = if jobs == 1 {
+                    result.source_seconds
+                } else {
+                    0.0
+                };
+                let name = source.path.file_name().unwrap().to_string_lossy();
+                if source.force_full_scan && !full_scan {
+                    println!("[{index:02}/{total}] full_scan=true multi-kill-source | {name}")
+                }
+                let Some(detections) = result.detections else {
+                    let reason = result
+                        .error
+                        .unwrap_or_default()
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    println!(
+                        "[{index:02}/{total}] SKIP {} video-unreadable lang={} | {name}{}",
+                        c.target.code(),
+                        source.language.code(),
+                        if c.verbose && !reason.is_empty() {
+                            format!(" | {reason}")
+                        } else {
+                            String::new()
+                        }
+                    );
+                    let mut row = reports::blank_record(
+                        index,
+                        &source.path,
+                        result.duration,
+                        "unreadable",
+                        "video-unreadable",
+                        "ocr",
+                    );
+                    row.insert(
+                        "ProbeSeconds".into(),
+                        format!("{:.3}", result.probe_seconds),
+                    );
+                    row.insert(
+                        "TotalSeconds".into(),
+                        format!("{:.3}", scan_cost + source_started.elapsed().as_secs_f64()),
+                    );
+                    records.push(row);
+                    continue;
+                };
+                if detections.len() == 1 && detections[0].event_sec.is_none() {
+                    let d = &detections[0];
+                    let timing = Timing {
+                        probe: result.probe_seconds,
+                        trim: 0.0,
+                        total: scan_cost + source_started.elapsed().as_secs_f64(),
+                    };
+                    skip(&c, index, total, source, d, timing, false);
+                    records.push(reports::skipped_record(index, &source.path, d, timing));
+                    continue;
+                }
+                for d in std::mem::take(&mut early_skips[index - 1]) {
+                    let timing = Timing {
+                        probe: result.probe_seconds,
+                        trim: 0.0,
+                        total: scan_cost + source_started.elapsed().as_secs_f64(),
+                    };
+                    skip(&c, index, total, source, &d, timing, true);
+                    records.push(reports::skipped_record(index, &source.path, &d, timing));
+                }
+                for d in std::mem::take(&mut duplicate_skips[index - 1]) {
+                    let timing = Timing {
+                        probe: result.probe_seconds,
+                        trim: 0.0,
+                        total: scan_cost + source_started.elapsed().as_secs_f64(),
+                    };
+                    skip(&c, index, total, source, &d, timing, false);
+                    records.push(reports::skipped_record(index, &source.path, &d, timing));
+                }
+                let mut produced = false;
+                for task in &planned[index - 1] {
                     crate::cancellation::check()?;
-                    encoder = encoded.encoder;
-                    trim_encoder.record_parallel_codec(&encoder);
-                    trim_seconds = encoded.encode_seconds;
-                    let output_probe_seconds = encoded.probe_seconds;
-                    let task_started = encoded.started;
-                    let staged = encoded.staged;
-                    let publication_started = Instant::now();
-                    staged
-                        .publish(&input_files, false)
-                        .map_err(|e| e.to_string())?;
-                    let publication_seconds = publication_started.elapsed().as_secs_f64();
-                    let total_seconds = task_started.elapsed().as_secs_f64();
-                    encode_sum += trim_seconds;
-                    output_probe_sum += output_probe_seconds;
-                    publication_sum += publication_seconds;
-                    task_total_sum += total_seconds;
-                    trim_tasks.push(json!({"sequence":task.sequence,
+                    let plan = &task.clip;
+                    let d = &plan.detection;
+                    let mut encoder = String::new();
+                    let mut output = String::new();
+                    let mut trim_seconds = 0.0;
+                    if let Some(path) = &task.output {
+                        debug_assert_eq!(task.sequence, clips.len() + 1);
+                        let encoded = trim_queue.next()?;
+                        crate::cancellation::check()?;
+                        encoder = encoded.encoder;
+                        trim_encoder.record_parallel_codec(&encoder);
+                        trim_seconds = encoded.encode_seconds;
+                        let output_probe_seconds = encoded.probe_seconds;
+                        let task_started = encoded.started;
+                        let staged = encoded.staged;
+                        let publication_started = Instant::now();
+                        staged
+                            .publish(&input_files, false)
+                            .map_err(|e| e.to_string())?;
+                        let publication_seconds = publication_started.elapsed().as_secs_f64();
+                        let total_seconds = task_started.elapsed().as_secs_f64();
+                        encode_sum += trim_seconds;
+                        output_probe_sum += output_probe_seconds;
+                        publication_sum += publication_seconds;
+                        task_total_sum += total_seconds;
+                        trim_tasks.push(json!({"sequence":task.sequence,
                         "encode_seconds":reports::round3(trim_seconds),
                         "output_probe_seconds":reports::round3(output_probe_seconds),
                         "publication_seconds":reports::round3(publication_seconds),
                         "total_seconds":reports::round3(total_seconds)}));
-                    *encoders.entry(encoder.clone()).or_default() += 1;
-                    clips.push(path.clone());
-                    if c.split_targets() {
-                        targets
-                            .entry(d.target.clone())
-                            .or_default()
-                            .push(path.clone())
+                        *encoders.entry(encoder.clone()).or_default() += 1;
+                        clips.push(path.clone());
+                        if c.split_targets() {
+                            targets
+                                .entry(d.target.clone())
+                                .or_default()
+                                .push(path.clone())
+                        }
+                        output = path.display().to_string();
+                        produced = true;
+                        // Only count clips that were successfully published (not dry-run).
+                        trim_completed_clips += 1;
+                        progress_phase_current(
+                            "trim",
+                            trim_completed_clips,
+                            trim_total_clips,
+                            trim_workers,
+                        );
+                        trim_queue.submit()?;
                     }
-                    output = path.display().to_string();
-                    produced = true;
-                    // Only count clips that were successfully published (not dry-run).
-                    trim_completed_clips += 1;
-                    progress_phase_current(
-                        "trim",
-                        trim_completed_clips,
-                        trim_total_clips,
-                        trim_workers,
+                    let t = Timing {
+                        probe: result.probe_seconds,
+                        trim: trim_seconds,
+                        total: scan_cost + source_started.elapsed().as_secs_f64(),
+                    };
+                    println!(
+                        "[{index:02}/{total}] INCLUDE {} {}s {:.3}-{:.3} {} lang={} | {name}",
+                        d.target,
+                        if d.event_secs.is_empty() {
+                            format!("{:.3}", d.event_sec.unwrap_or(0.0))
+                        } else {
+                            d.event_secs.clone()
+                        },
+                        plan.start_sec,
+                        plan.end_sec,
+                        d.method,
+                        source.language.code()
                     );
-                    trim_queue.submit()?;
+                    profile_line(&c, index, total, source, "INCLUDE", d, t);
+                    records.push(reports::included_record(
+                        index,
+                        &source.path,
+                        d,
+                        [plan.start_sec, plan.end_sec],
+                        &encoder,
+                        &output,
+                        t,
+                    ));
                 }
-                let t = Timing {
-                    probe: result.probe_seconds,
-                    trim: trim_seconds,
-                    total: scan_cost + source_started.elapsed().as_secs_f64(),
-                };
-                println!(
-                    "[{index:02}/{total}] INCLUDE {} {}s {:.3}-{:.3} {} lang={} | {name}",
-                    d.target,
-                    if d.event_secs.is_empty() {
-                        format!("{:.3}", d.event_sec.unwrap_or(0.0))
-                    } else {
-                        d.event_secs.clone()
-                    },
-                    plan.start_sec,
-                    plan.end_sec,
-                    d.method,
-                    source.language.code()
-                );
-                profile_line(&c, index, total, source, "INCLUDE", d, t);
-                records.push(reports::included_record(
-                    index,
-                    &source.path,
-                    d,
-                    [plan.start_sec, plan.end_sec],
-                    &encoder,
-                    &output,
-                    t,
-                ));
-            }
-            if produced {
-                archived.push(source.path.clone())
-            }
-        }
-        if !c.dry_run {
-            progress_phase_done("trim", trim_completed_clips, trim_workers)?;
-        }
-        // Keep the historical CSV failure gate before merge/archive, but charge
-        // this reporting interval only to reporting, not to trim or merge.
-        phases.enter(Phase::Reporting, started.elapsed().as_secs_f64());
-        reports::write_records(&paths.directory, &run_id, &records, &cache_status)
-            .map_err(|e| e.to_string())?;
-        phases.enter(Phase::Merge, started.elapsed().as_secs_f64());
-        let mut merge_outputs = Vec::new();
-        let (mut merge_duration, mut merge_size) = (0.0, 0.0);
-        if c.merge_enabled(inputs.single_file) {
-            // Build the actual output list only when there are clips and not a dry-run.
-            let outputs: Vec<_> = if !clips.is_empty() && !c.dry_run {
-                if c.split_targets() {
-                    ["self-death", "own-kill"]
-                        .into_iter()
-                        .filter_map(|target| {
-                            targets.get(target).map(|clips| {
-                                (
-                                    target,
-                                    clips,
-                                    paths
-                                        .split_merges
-                                        .iter()
-                                        .find(|(t, _)| t == target)
-                                        .unwrap()
-                                        .1
-                                        .clone(),
-                                )
-                            })
-                        })
-                        .collect()
-                } else {
-                    vec![(c.target.code(), &clips, paths.merged.clone())]
+                if produced {
+                    archived.push(source.path.clone())
                 }
-            } else {
-                vec![]
-            };
-            let merge_total = outputs.len();
-            let merge_workers = if merge_total > 0 { 1 } else { 0 };
-            if merge_total == 0 {
-                progress_phase_skipped("merge", if c.dry_run { "dry-run" } else { "no-clips" }, 0);
-            } else {
-                progress_phase_start("merge", merge_total, merge_workers);
             }
-            let mut merge_done = 0;
-            for (target, clips, destination) in outputs {
-                crate::cancellation::check()?;
-                let staged = crate::media_output::MediaOutput::reserve(
-                    &destination,
-                    c.overwrite,
-                    &input_files,
-                )
+            if !c.dry_run {
+                progress_phase_done("trim", trim_completed_clips, trim_workers)?;
+            }
+            // Keep the historical CSV failure gate before merge/archive, but charge
+            // this reporting interval only to reporting, not to trim or merge.
+            phases.enter(Phase::Reporting, started.elapsed().as_secs_f64());
+            reports::write_records(&paths.directory, &run_id, &records, &cache_status)
                 .map_err(|e| e.to_string())?;
-                tools
-                    .concat_clips(clips, staged.temporary())
+            phases.enter(Phase::Merge, started.elapsed().as_secs_f64());
+            if c.merge_enabled(inputs.single_file) {
+                // Build the actual output list only when there are clips and not a dry-run.
+                let outputs: Vec<_> = if !clips.is_empty() && !c.dry_run {
+                    if c.split_targets() {
+                        ["self-death", "own-kill"]
+                            .into_iter()
+                            .filter_map(|target| {
+                                targets.get(target).map(|clips| {
+                                    (
+                                        target,
+                                        clips,
+                                        paths
+                                            .split_merges
+                                            .iter()
+                                            .find(|(t, _)| t == target)
+                                            .unwrap()
+                                            .1
+                                            .clone(),
+                                    )
+                                })
+                            })
+                            .collect()
+                    } else {
+                        vec![(c.target.code(), &clips, paths.merged.clone())]
+                    }
+                } else {
+                    vec![]
+                };
+                let merge_total = outputs.len();
+                let merge_workers = if merge_total > 0 { 1 } else { 0 };
+                if merge_total == 0 {
+                    progress_phase_skipped(
+                        "merge",
+                        if c.dry_run { "dry-run" } else { "no-clips" },
+                        0,
+                    );
+                } else {
+                    progress_phase_start("merge", merge_total, merge_workers);
+                }
+                let mut merge_done = 0;
+                for (target, clips, destination) in outputs {
+                    crate::cancellation::check()?;
+                    let staged = crate::media_output::MediaOutput::reserve(
+                        &destination,
+                        c.overwrite,
+                        &input_files,
+                    )
                     .map_err(|e| e.to_string())?;
-                let duration = tools
-                    .duration_sec(staged.temporary())
-                    .map_err(|e| e.to_string())?;
-                let size = fs::metadata(staged.temporary())
-                    .map_err(|e| e.to_string())?
-                    .len() as f64
-                    / 1048576.0;
-                let list = staged
-                    .publish(&input_files, true)
-                    .map_err(|e| e.to_string())?
-                    .ok_or("merge concat list was not published")?;
-                merge_duration += duration;
-                merge_size += size;
-                merge_outputs.push(json!({"target":target,"path":destination,"concat_list":list}));
-                merge_done += 1;
-                progress_phase_current("merge", merge_done, merge_total, merge_workers);
+                    tools
+                        .concat_clips(clips, staged.temporary())
+                        .map_err(|e| e.to_string())?;
+                    let duration = tools
+                        .duration_sec(staged.temporary())
+                        .map_err(|e| e.to_string())?;
+                    let size = fs::metadata(staged.temporary())
+                        .map_err(|e| e.to_string())?
+                        .len() as f64
+                        / 1048576.0;
+                    let list = staged
+                        .publish(&input_files, true)
+                        .map_err(|e| e.to_string())?
+                        .ok_or("merge concat list was not published")?;
+                    merge_duration += duration;
+                    merge_size += size;
+                    merge_outputs
+                        .push(json!({"target":target,"path":destination,"concat_list":list}));
+                    merge_done += 1;
+                    progress_phase_current("merge", merge_done, merge_total, merge_workers);
+                }
+                if merge_total > 0 {
+                    progress_phase_done("merge", merge_done, merge_workers)?;
+                }
+            } else {
+                progress_phase_skipped("merge", "disabled", 0);
             }
-            if merge_total > 0 {
-                progress_phase_done("merge", merge_done, merge_workers)?;
+            phases.enter(Phase::Archive, started.elapsed().as_secs_f64());
+            if c.move_originals && !c.dry_run {
+                crate::cancellation::check()?;
+                let (dir, moved, failed) =
+                    crate::output_files::archive_sources(&archived, &paths.directory)
+                        .map_err(|e| e.to_string())?;
+                originals_dir = dir.display().to_string();
+                originals_moved = moved;
+                originals_failed = failed;
             }
-        } else {
-            progress_phase_skipped("merge", "disabled", 0);
-        }
-        phases.enter(Phase::Archive, started.elapsed().as_secs_f64());
-        let (mut originals_dir, mut originals_moved, mut originals_failed) = (String::new(), 0, 0);
-        if c.move_originals && !c.dry_run {
-            crate::cancellation::check()?;
-            let (dir, moved, failed) =
-                crate::output_files::archive_sources(&archived, &paths.directory)
-                    .map_err(|e| e.to_string())?;
-            originals_dir = dir.display().to_string();
-            originals_moved = moved;
-            originals_failed = failed;
-        }
+            Ok(())
+        })();
         phases.enter(Phase::Reporting, started.elapsed().as_secs_f64());
         let included = records.iter().filter(|r| r["Status"] == "included").count();
         let skipped = records
@@ -1334,6 +1347,37 @@ mod production {
         // JSON serialization, writes and stdout emission are excluded by contract.
         profile["stages"] = phases.finish(started.elapsed().as_secs_f64());
         summary["profile_total_sec"] = profile["stages"]["total"].clone();
+        if let Err(err) = run_result {
+            profile["partial"] = json!(true);
+            profile["failure_reason"] = json!(err);
+            summary["partial"] = json!(true);
+            summary["failure_reason"] = json!(err);
+            if let Err(e) =
+                reports::write_records(&paths.directory, &run_id, &records, &cache_status)
+            {
+                eprintln!("WARNING: failed to write partial CSV reports: {e}");
+            }
+            if let Err(e) = reports::write_json(&profile_path, &profile) {
+                eprintln!("WARNING: failed to write partial profile.json: {e}");
+            }
+            match reports::encode_summary(
+                &summary,
+                c.min_event_sec.max(0.0),
+                c.molotov_elim_before.max(0.0),
+            )
+            .and_then(|text| reports::write_text(&paths.directory.join("summary.json"), &text))
+            {
+                Ok(()) => {}
+                Err(e) => eprintln!("WARNING: failed to write partial summary.json: {e}"),
+            }
+            if let Some(backup) = &backup_dir {
+                eprintln!(
+                    "Previous output directory preserved at: {}",
+                    backup.display()
+                );
+            }
+            return Err(err);
+        }
         reports::write_json(&profile_path, &profile).map_err(|e| e.to_string())?;
         if c.profile {
             println!(
@@ -1350,6 +1394,14 @@ mod production {
         reports::write_text(&paths.directory.join("summary.json"), &summary_text)
             .map_err(|e| e.to_string())?;
         println!("SUMMARY {summary_text}");
+        if let Some(backup) = &backup_dir {
+            if let Err(e) = fs::remove_dir_all(backup) {
+                eprintln!(
+                    "WARNING: failed to remove previous output backup {}: {e}",
+                    backup.display()
+                );
+            }
+        }
         Ok(if included == 0 { 2 } else { 0 })
     }
 }
