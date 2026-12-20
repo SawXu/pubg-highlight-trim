@@ -6,6 +6,9 @@ use crate::scan::{build_adaptive_scan_times, build_text_priority_scan_times, Sca
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+/// Default byte budget for per-worker decoded frame cache (128 MiB).
+pub const DEFAULT_DECODED_FRAME_CACHE_MAX_BYTES: usize = 128 * 1024 * 1024;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OcrConfig {
@@ -44,6 +47,7 @@ pub struct OcrConfig {
     pub refine_max_seconds: Option<f64>,
     pub assist_max_seconds: Option<f64>,
     pub decoded_frame_cache_size: usize,
+    pub decoded_frame_cache_max_bytes: usize,
 }
 impl Default for OcrConfig {
     fn default() -> Self {
@@ -83,6 +87,7 @@ impl Default for OcrConfig {
             refine_max_seconds: None,
             assist_max_seconds: None,
             decoded_frame_cache_size: 8,
+            decoded_frame_cache_max_bytes: DEFAULT_DECODED_FRAME_CACHE_MAX_BYTES,
         }
     }
 }
@@ -165,6 +170,9 @@ impl OcrConfig {
         if self.decoded_frame_cache_size < 1 {
             return Err("decoded_frame_cache_size must be positive".into());
         }
+        if self.decoded_frame_cache_max_bytes < 1 {
+            return Err("decoded_frame_cache_max_bytes must be positive".into());
+        }
         Ok(())
     }
     fn schedule(&self) -> ScanConfig {
@@ -240,6 +248,10 @@ pub trait ScanBackend {
     }
     fn health(&self, _frame: &Self::Frame) -> Health {
         Health::Unknown
+    }
+    /// Approximate memory footprint of a decoded frame in bytes.
+    fn frame_bytes(&self, _frame: &Self::Frame) -> usize {
+        0
     }
     /// Classification is independent of the human-readable error returned by a read.
     fn failure_kind(&self) -> ScanFailureKind {
@@ -372,7 +384,8 @@ struct Scanner<'a, B: ScanBackend, R: EventRules> {
     health: BTreeMap<i64, Health>,
     panels: BTreeSet<i64>,
     own_probes: BTreeMap<i64, Vec<TextEvent>>,
-    frames: VecDeque<(i64, B::Frame)>,
+    frames: VecDeque<(i64, B::Frame, usize)>,
+    frame_cache_bytes: usize,
     cache: BTreeMap<(bool, i64), (String, String)>,
 }
 fn key(t: f64) -> i64 {
@@ -401,7 +414,7 @@ fn normalize(text: &str) -> String {
 impl<B: ScanBackend, R: EventRules> Scanner<'_, B, R> {
     fn load_frame(&mut self, sec: f64, seconds: &mut f64) -> Result<bool, String> {
         let k = key(sec.max(0.0));
-        if self.frames.iter().any(|(t, _)| *t == k) {
+        if self.frames.iter().any(|(t, _, _)| *t == k) {
             return Ok(true);
         }
         let read = self.backend.read_frame(sec)?;
@@ -412,9 +425,16 @@ impl<B: ScanBackend, R: EventRules> Scanner<'_, B, R> {
         if self.backend.panel_risk(&frame) {
             self.panels.insert(k);
         }
-        self.frames.push_back((k, frame));
-        if self.frames.len() > self.config.decoded_frame_cache_size {
-            self.frames.pop_front();
+        let bytes = self.backend.frame_bytes(&frame);
+        self.frames.push_back((k, frame, bytes));
+        self.frame_cache_bytes = self.frame_cache_bytes.saturating_add(bytes);
+        while self.frames.len() > 1
+            && (self.frames.len() > self.config.decoded_frame_cache_size
+                || self.frame_cache_bytes > self.config.decoded_frame_cache_max_bytes)
+        {
+            if let Some((_, _, evicted_bytes)) = self.frames.pop_front() {
+                self.frame_cache_bytes = self.frame_cache_bytes.saturating_sub(evicted_bytes);
+            }
         }
         Ok(true)
     }
@@ -428,7 +448,7 @@ impl<B: ScanBackend, R: EventRules> Scanner<'_, B, R> {
             return Ok(*h);
         }
         let h = if self.load_frame(sec, &mut cost.frame)? {
-            let (_, frame) = self.frames.iter().find(|(t, _)| *t == k).unwrap();
+            let (_, frame, _) = self.frames.iter().find(|(t, _, _)| *t == k).unwrap();
             self.backend.health(frame)
         } else {
             Health::Unknown
@@ -651,7 +671,7 @@ impl<B: ScanBackend, R: EventRules> Scanner<'_, B, R> {
             if clean_only && self.panels.contains(&frame_key) {
                 return Ok(result);
             }
-            let frame = &self.frames.iter().find(|(k, _)| *k == frame_key).unwrap().1;
+            let frame = &self.frames.iter().find(|(k, _, _)| *k == frame_key).unwrap().1;
             if gate && self.config.brightness_gate && self.config.brightness_gate_mode != "none" {
                 let gate_started = self.backend.now();
                 let outcome = self.backend.gate(frame, self.config)?;
@@ -974,6 +994,7 @@ pub fn detect_events<B: ScanBackend, R: EventRules>(
         panels: BTreeSet::new(),
         own_probes: BTreeMap::new(),
         frames: VecDeque::new(),
+        frame_cache_bytes: 0,
         cache: BTreeMap::new(),
     };
     let schedule = config.schedule();
@@ -1206,5 +1227,192 @@ fn snapshot<B: ScanBackend, R: EventRules>(
         refine_ocr_seconds: scanner.stats.refine_ocr_seconds,
         assist_ocr_seconds: scanner.stats.assist_ocr_seconds,
         ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct SizedFrameBackend {
+        frame_bytes: usize,
+        reads: usize,
+    }
+
+    impl ScanBackend for SizedFrameBackend {
+        type Frame = usize;
+
+        fn frame_bytes(&self, frame: &Self::Frame) -> usize {
+            *frame
+        }
+
+        fn read_frame(&mut self, _seconds: f64) -> Result<FrameRead<Self::Frame>, String> {
+            self.reads += 1;
+            Ok(FrameRead {
+                frame: Some(self.frame_bytes),
+                seconds: 0.0,
+            })
+        }
+
+        fn recognize(
+            &mut self,
+            _frame: &Self::Frame,
+            _roi: [f64; 4],
+            _width: u32,
+        ) -> Result<Recognition, String> {
+            Ok(Recognition {
+                text: String::new(),
+                scores: String::new(),
+                seconds: 0.0,
+                frame_seconds: 0.0,
+            })
+        }
+
+        fn gate(&mut self, _frame: &Self::Frame, _config: &OcrConfig) -> Result<GateResult, String> {
+            Ok(GateResult {
+                passed: true,
+                reason: "ok".into(),
+            })
+        }
+
+        fn now(&mut self) -> f64 {
+            0.0
+        }
+    }
+
+    struct DummyRules;
+    impl EventRules for DummyRules {
+        fn extract(&self, _text: &str, _target: &str, _allow_assist: bool) -> Vec<TextEvent> {
+            Vec::new()
+        }
+        fn same_event(&self, _left: &TextEvent, _right: &TextEvent) -> bool {
+            false
+        }
+        fn same_noisy_event(&self, _left: &TextEvent, _right: &TextEvent) -> bool {
+            false
+        }
+        fn same_followup_subject(&self, _left: &TextEvent, _right: &TextEvent) -> bool {
+            false
+        }
+        fn has_assist(&self, _text: &str) -> bool {
+            false
+        }
+        fn is_assist(&self, _text: &str) -> bool {
+            false
+        }
+        fn is_delayed(&self, _text: &str) -> bool {
+            false
+        }
+        fn has_own_candidate(&self, _text: &str) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn decoded_frame_cache_evicts_by_byte_budget_for_4k_frames() {
+        const FRAME_4K_BGR_BYTES: usize = 3840 * 2160 * 3; // 24,883,200 bytes (~23.73 MiB)
+        let mut backend = SizedFrameBackend {
+            frame_bytes: FRAME_4K_BGR_BYTES,
+            reads: 0,
+        };
+        let rules = DummyRules;
+        let config = OcrConfig {
+            decoded_frame_cache_size: 8,
+            decoded_frame_cache_max_bytes: 64 * 1024 * 1024, // 64 MiB -> at most 2 4K frames
+            ..OcrConfig::default()
+        };
+        let mut scanner = Scanner {
+            backend: &mut backend,
+            rules: &rules,
+            config: &config,
+            stats: OcrRuntimeStats::default(),
+            health: BTreeMap::new(),
+            panels: BTreeSet::new(),
+            own_probes: BTreeMap::new(),
+            frames: VecDeque::new(),
+            frame_cache_bytes: 0,
+            cache: BTreeMap::new(),
+        };
+
+        let mut secs = 0.0;
+        for t in [1.0, 2.0, 3.0, 4.0, 5.0] {
+            assert!(scanner.load_frame(t, &mut secs).unwrap());
+            assert!(scanner.frames.len() <= 2);
+            assert!(scanner.frame_cache_bytes <= config.decoded_frame_cache_max_bytes);
+        }
+        assert_eq!(scanner.frames.len(), 2);
+        assert_eq!(scanner.frame_cache_bytes, 2 * FRAME_4K_BGR_BYTES);
+        assert_eq!(scanner.frames[0].0, key(4.0));
+        assert_eq!(scanner.frames[1].0, key(5.0));
+    }
+
+    #[test]
+    fn decoded_frame_cache_keeps_at_least_one_oversized_frame() {
+        const FRAME_8K_BGR_BYTES: usize = 7680 * 4320 * 3; // ~99.5 MB
+        let mut backend = SizedFrameBackend {
+            frame_bytes: FRAME_8K_BGR_BYTES,
+            reads: 0,
+        };
+        let rules = DummyRules;
+        let config = OcrConfig {
+            decoded_frame_cache_size: 8,
+            decoded_frame_cache_max_bytes: 32 * 1024 * 1024, // smaller than a single frame
+            ..OcrConfig::default()
+        };
+        let mut scanner = Scanner {
+            backend: &mut backend,
+            rules: &rules,
+            config: &config,
+            stats: OcrRuntimeStats::default(),
+            health: BTreeMap::new(),
+            panels: BTreeSet::new(),
+            own_probes: BTreeMap::new(),
+            frames: VecDeque::new(),
+            frame_cache_bytes: 0,
+            cache: BTreeMap::new(),
+        };
+
+        let mut secs = 0.0;
+        assert!(scanner.load_frame(1.0, &mut secs).unwrap());
+        assert_eq!(scanner.frames.len(), 1);
+        assert_eq!(scanner.frame_cache_bytes, FRAME_8K_BGR_BYTES);
+
+        assert!(scanner.load_frame(2.0, &mut secs).unwrap());
+        assert_eq!(scanner.frames.len(), 1);
+        assert_eq!(scanner.frames[0].0, key(2.0));
+        assert_eq!(scanner.frame_cache_bytes, FRAME_8K_BGR_BYTES);
+    }
+
+    #[test]
+    fn decoded_frame_cache_respects_frame_count_limit_when_smaller() {
+        let mut backend = SizedFrameBackend {
+            frame_bytes: 1024,
+            reads: 0,
+        };
+        let rules = DummyRules;
+        let config = OcrConfig {
+            decoded_frame_cache_size: 3,
+            decoded_frame_cache_max_bytes: DEFAULT_DECODED_FRAME_CACHE_MAX_BYTES,
+            ..OcrConfig::default()
+        };
+        let mut scanner = Scanner {
+            backend: &mut backend,
+            rules: &rules,
+            config: &config,
+            stats: OcrRuntimeStats::default(),
+            health: BTreeMap::new(),
+            panels: BTreeSet::new(),
+            own_probes: BTreeMap::new(),
+            frames: VecDeque::new(),
+            frame_cache_bytes: 0,
+            cache: BTreeMap::new(),
+        };
+
+        let mut secs = 0.0;
+        for t in [1.0, 2.0, 3.0, 4.0, 5.0] {
+            assert!(scanner.load_frame(t, &mut secs).unwrap());
+        }
+        assert_eq!(scanner.frames.len(), 3);
+        assert_eq!(scanner.frame_cache_bytes, 3 * 1024);
     }
 }
