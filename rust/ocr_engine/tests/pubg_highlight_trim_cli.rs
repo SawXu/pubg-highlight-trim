@@ -65,6 +65,8 @@ fn invalid_arguments_exit_two_without_a_fabricated_run_summary() {
         vec!["video.mp4", "--after", "oops"],
         vec!["video.mp4", "--output-dir"],
         vec!["video.mp4", "--merge", "--no-merge"],
+        vec!["video.mp4", "--files", "other.mp4"],
+        vec!["--files", "other.mp4", "--", "video.mp4"],
         vec!["one.mp4", "two.mp4"],
     ] {
         let o = invoke(&args);

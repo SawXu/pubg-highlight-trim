@@ -228,7 +228,7 @@ pub struct Config {
     pub input: Option<PathBuf>,
 
     /// Explicit video file paths to process (bypasses directory target filtering).
-    #[arg(long, num_args = 1.., action = clap::ArgAction::Set, help_heading = "Input")]
+    #[arg(long, num_args = 1.., action = clap::ArgAction::Set, conflicts_with = "input", help_heading = "Input")]
     pub files: Vec<PathBuf>,
     /// Recursively search subdirectories when scanning an input directory.
     #[arg(long, help_heading = "Input")]
@@ -443,7 +443,8 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::Config;
-    use clap::CommandFactory;
+    use clap::{error::ErrorKind, CommandFactory, Parser};
+    use std::path::PathBuf;
 
     #[test]
     fn all_cli_arguments_have_help_text_and_sections() {
@@ -485,8 +486,6 @@ mod tests {
 
     #[test]
     fn no_brightness_gate_conflicts_with_brightness_gate_mode() {
-        use clap::{error::ErrorKind, Parser};
-
         for args in [
             vec![
                 "pubg-highlight-trim",
@@ -509,7 +508,6 @@ mod tests {
     #[test]
     fn effective_brightness_gate_mode_reflects_no_brightness_gate() {
         use super::GateMode;
-        use clap::Parser;
 
         let default_cfg = Config::try_parse_from(["pubg-highlight-trim"]).unwrap();
         assert_eq!(
@@ -542,8 +540,6 @@ mod tests {
 
     #[test]
     fn ocr_threads_parses_cli_and_rejects_invalid() {
-        use clap::Parser;
-
         let prev = std::env::var_os("PUBG_OCR_THREADS");
         std::env::remove_var("PUBG_OCR_THREADS");
 
@@ -565,5 +561,57 @@ mod tests {
             Some(v) => std::env::set_var("PUBG_OCR_THREADS", v),
             None => std::env::remove_var("PUBG_OCR_THREADS"),
         }
+    }
+
+    #[test]
+    fn positional_input_conflicts_with_files() {
+        for args in [
+            vec!["pubg-highlight-trim", "video.mp4", "--files", "other.mp4"],
+            vec![
+                "pubg-highlight-trim",
+                "--files",
+                "other.mp4",
+                "--",
+                "video.mp4",
+            ],
+        ] {
+            let err = Config::try_parse_from(&args).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ArgumentConflict, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn merge_optional_value_behavior_is_locked() {
+        // Space-separated `--merge <path>` is part of the documented CLI contract,
+        // so `--merge video.mp4` consumes `video.mp4` as the merge output path.
+        let swallowed = Config::try_parse_from(["pubg-highlight-trim", "--merge", "video.mp4"])
+            .expect("space-separated --merge <path> should parse");
+        assert_eq!(swallowed.merge, Some(Some(PathBuf::from("video.mp4"))));
+        assert_eq!(swallowed.input, None);
+
+        // Passing positional input before `--merge`, or after `--`, keeps bare `--merge`.
+        let before = Config::try_parse_from(["pubg-highlight-trim", "video.mp4", "--merge"])
+            .expect("positional before --merge should parse");
+        assert_eq!(before.merge, Some(None));
+        assert_eq!(before.input, Some(PathBuf::from("video.mp4")));
+
+        let after_sep =
+            Config::try_parse_from(["pubg-highlight-trim", "--merge", "--", "video.mp4"])
+                .expect("--merge -- <input> should parse");
+        assert_eq!(after_sep.merge, Some(None));
+        assert_eq!(after_sep.input, Some(PathBuf::from("video.mp4")));
+
+        // Explicit `--merge=<path>` or `--merge <path> <input>` binds both cleanly.
+        let with_eq =
+            Config::try_parse_from(["pubg-highlight-trim", "--merge=out.mp4", "video.mp4"])
+                .expect("--merge=<path> <input> should parse");
+        assert_eq!(with_eq.merge, Some(Some(PathBuf::from("out.mp4"))));
+        assert_eq!(with_eq.input, Some(PathBuf::from("video.mp4")));
+
+        let with_space =
+            Config::try_parse_from(["pubg-highlight-trim", "--merge", "out.mp4", "video.mp4"])
+                .expect("--merge <path> <input> should parse");
+        assert_eq!(with_space.merge, Some(Some(PathBuf::from("out.mp4"))));
+        assert_eq!(with_space.input, Some(PathBuf::from("video.mp4")));
     }
 }
