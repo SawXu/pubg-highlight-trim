@@ -210,3 +210,30 @@ fn explicit_options_keep_unicode_paths_and_independent_diagnostics() {
         assert_eq!(config(&["input", "--target", t])["target"], t)
     }
 }
+#[test]
+fn explicit_missing_or_directory_candidate_csv_exits_two_without_scanning() {
+    let missing = std::env::temp_dir().join("pubg-missing-candidate-csv-issue-126.csv");
+    let _ = std::fs::remove_file(&missing);
+    let out = invoke(&[
+        "a-definitely-missing-input.mp4",
+        "--candidate-csv",
+        missing.to_str().unwrap(),
+    ]);
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.starts_with("ERROR "), "{stderr}");
+    assert!(stderr.contains("--candidate-csv"), "{stderr}");
+    assert!(out.stdout.is_empty());
+
+    let dir = std::env::temp_dir();
+    let out = invoke(&[
+        "a-definitely-missing-input.mp4",
+        "--candidate-csv",
+        dir.to_str().unwrap(),
+    ]);
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.starts_with("ERROR "), "{stderr}");
+    assert!(stderr.contains("not a file"), "{stderr}");
+    assert!(out.stdout.is_empty());
+}

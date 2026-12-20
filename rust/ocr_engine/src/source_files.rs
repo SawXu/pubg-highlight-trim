@@ -384,9 +384,24 @@ pub fn discover_candidates(config: &Config, inputs: &Inputs) -> Option<PathBuf> 
         .into_iter()
         .max_by_key(|p| fs::metadata(p).and_then(|s| s.modified()).ok())
 }
+pub fn validate_candidate_csv(path: &Path) -> Result<(), String> {
+    if !path.exists() {
+        return Err(format!(
+            "Explicit --candidate-csv does not exist: {}",
+            path.display()
+        ));
+    }
+    if !path.is_file() {
+        return Err(format!(
+            "Explicit --candidate-csv is not a file: {}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
 pub fn read_candidates(path: Option<&Path>) -> Result<BTreeMap<String, Vec<f64>>, String> {
     let mut out = BTreeMap::new();
-    let Some(path) = path.filter(|p| p.exists()) else {
+    let Some(path) = path else {
         return Ok(out);
     };
     let bytes = fs::read(path).map_err(|e| e.to_string())?;
