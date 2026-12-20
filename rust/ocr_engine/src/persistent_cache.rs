@@ -149,3 +149,55 @@ pub(crate) fn atomic_replace(source: &Path, destination: &Path) -> io::Result<()
         Ok(())
     }
 }
+
+pub(crate) fn atomic_write_with<F>(destination: &Path, write_fn: F) -> io::Result<()>
+where
+    F: FnOnce(&mut File) -> io::Result<()>,
+{
+    let parent = destination.parent().unwrap_or_else(|| Path::new("."));
+    if !parent.as_os_str().is_empty() {
+        fs::create_dir_all(parent)?;
+    }
+    let file_name = destination
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let pid = std::process::id();
+    let mut allocated = None;
+    for _ in 0..4096 {
+        let seq = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{file_name}.{pid}.{seq}.tmp"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => {
+                allocated = Some((candidate, file));
+                break;
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    let (temporary, mut file) = allocated.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "unable to allocate unique temporary file",
+        )
+    })?;
+    let result = (|| {
+        write_fn(&mut file)?;
+        file.sync_all()?;
+        drop(file);
+        atomic_replace(&temporary, destination)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
+pub(crate) fn atomic_write_bytes(destination: &Path, bytes: &[u8]) -> io::Result<()> {
+    atomic_write_with(destination, |file| file.write_all(bytes))
+}
