@@ -562,9 +562,6 @@ mod production {
         settings.threads = settings
             .threads
             .min((cpu / jobs.min(inputs.sources.len())).max(1));
-        settings
-            .identity
-            .push_str(&format!(":effective-threads={}", settings.threads));
         let cache_dir = if c.no_fast_path {
             None
         } else {

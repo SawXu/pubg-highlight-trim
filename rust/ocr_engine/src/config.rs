@@ -115,6 +115,12 @@ fn ocr_device(v: &str) -> Result<i32, String> {
         .filter(|n| *n >= 0)
         .ok_or_else(|| "expected device id in 0..=2147483647".into())
 }
+fn ocr_threads(v: &str) -> Result<usize, String> {
+    v.parse::<usize>()
+        .ok()
+        .filter(|n| *n >= 1)
+        .ok_or_else(|| "expected a positive integer (>= 1)".into())
+}
 fn number(v: &str) -> Result<f64, String> {
     // argparse's float accepts surrounding whitespace, digit separators and
     // signed/case-insensitive NaN/Infinity. Finite checks belong to OcrConfig,
@@ -349,6 +355,9 @@ pub struct Config {
     /// Inference device index; CLI overrides the legacy environment variable.
     #[arg(long, env = "PUBG_OCR_DIRECTML_DEVICE_ID", default_value = "0", value_parser = ocr_device, allow_hyphen_values = true, help_heading = "OCR")]
     pub ocr_device_id: i32,
+    /// Intra-op CPU threads per OCR worker (positive integer; capped at runtime by CPU cores / --jobs).
+    #[arg(long, env = "PUBG_OCR_THREADS", default_value = "1", value_parser = ocr_threads, help_heading = "OCR")]
+    pub ocr_threads: usize,
     /// Maximum number of OCR inference calls allowed per video.
     #[arg(long, help_heading = "OCR")]
     pub ocr_max_calls: Option<usize>,
@@ -454,8 +463,8 @@ mod tests {
             checked += 1;
         }
         assert!(
-            checked >= 53,
-            "expected at least 53 CLI arguments, found {checked}"
+            checked >= 54,
+            "expected at least 54 CLI arguments, found {checked}"
         );
     }
 
@@ -514,5 +523,32 @@ mod tests {
             programmatic.effective_brightness_gate_mode(),
             GateMode::None
         );
+    }
+
+    #[test]
+    fn ocr_threads_parses_cli_and_rejects_invalid() {
+        use clap::Parser;
+
+        let prev = std::env::var_os("PUBG_OCR_THREADS");
+        std::env::remove_var("PUBG_OCR_THREADS");
+
+        let default_cfg = Config::try_parse_from(["pubg-highlight-trim"]).unwrap();
+        assert_eq!(default_cfg.ocr_threads, 1);
+
+        std::env::set_var("PUBG_OCR_THREADS", "3");
+        let env_cfg = Config::try_parse_from(["pubg-highlight-trim"]).unwrap();
+        assert_eq!(env_cfg.ocr_threads, 3);
+
+        let cli_cfg =
+            Config::try_parse_from(["pubg-highlight-trim", "--ocr-threads", "4"]).unwrap();
+        assert_eq!(cli_cfg.ocr_threads, 4);
+
+        assert!(Config::try_parse_from(["pubg-highlight-trim", "--ocr-threads", "0"]).is_err());
+        assert!(Config::try_parse_from(["pubg-highlight-trim", "--ocr-threads", "abc"]).is_err());
+
+        match prev {
+            Some(v) => std::env::set_var("PUBG_OCR_THREADS", v),
+            None => std::env::remove_var("PUBG_OCR_THREADS"),
+        }
     }
 }

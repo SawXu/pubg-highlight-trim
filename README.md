@@ -150,6 +150,7 @@ OCR options (advanced):
 | `--ocr-width` | `768` | Downscale OCR ROI to this width; `0` disables |
 | `--ocr-provider` | `auto` | Inference mode: `auto`, `cpu`, `directml`, or `directml-only`; case-insensitive, `dml` aliases `directml` |
 | `--ocr-device-id` | `0` | Non-negative inference device index (0–2147483647), used by DirectML |
+| `--ocr-threads` | `1` | Intra-op CPU threads per OCR worker (positive integer; also configurable via `PUBG_OCR_THREADS`, capped at runtime by CPU cores / `--jobs`) |
 | `--no-brightness-gate` | off | Disable the Rust bright outlined-text gate before coarse OCR |
 | `--brightness-gate-mode` / `--gate-mode` | `light` | Gate strictness before coarse OCR: `light` only skips near-empty dark frames, `full` adds outlined-glyph and horizontal-structure checks, `none` disables filtering |
 

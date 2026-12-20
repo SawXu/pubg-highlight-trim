@@ -197,8 +197,7 @@ mod cli_progress {
             Config::parse_from(std::iter::once("pubg_highlight_trim").chain(args.iter().copied()));
         let inputs = source_files::select(&c).unwrap();
         let cache_dir = c.cache_dir.as_ref().expect("--cache-dir required");
-        let mut settings = EngineSettings::discover().unwrap();
-        settings.identity.push_str(":effective-threads=1");
+        let settings = EngineSettings::discover().unwrap();
         for (index, source) in inputs.sources.iter().enumerate() {
             let config = source_config(&c, source, None);
             let key = persistent_cache::cache_key(

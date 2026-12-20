@@ -385,8 +385,7 @@ fn cached_empty_detection_with_failed_probe_is_still_an_unreadable_source() {
     let c = Config::try_parse_from(std::iter::once("app").chain(args)).unwrap();
     let inputs = source_files::select(&c).unwrap();
     let config = source_config(&c, &inputs.sources[0], None);
-    let mut settings = EngineSettings::discover().unwrap();
-    settings.identity.push_str(":effective-threads=1");
+    let settings = EngineSettings::discover().unwrap();
     let key = persistent_cache::cache_key(
         &src,
         &serde_json::json!({"config":config,"candidate_times":[]}),
