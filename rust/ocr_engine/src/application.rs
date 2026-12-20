@@ -286,7 +286,13 @@ mod production {
         source: Source,
         config: scanner::OcrConfig,
         candidates: Vec<f64>,
-        cache_key: Option<String>,
+    }
+    struct WorkerScanOutput {
+        result: ScanResult,
+        codec_name: Option<String>,
+        cache_hit: bool,
+        cache_read_seconds: f64,
+        cache_write_seconds: f64,
     }
     fn progress(current: usize, total: usize, workers: usize) {
         println!(
@@ -385,67 +391,81 @@ mod production {
         job: &ScanJob,
         tools: &FfmpegTools,
         engine: &crate::OcrEngine<crate::PpOcrRecognizer>,
-    ) -> Result<ScanResult, String> {
+    ) -> Result<(ScanResult, Option<String>), String> {
         let started = Instant::now();
-        let duration = match tools.duration_sec(&job.source.path) {
-            Ok(d) => d,
+        let meta = match tools.probe_metadata(&job.source.path) {
+            Ok(m) => m,
             Err(e) if is_unreadable(&e) => {
-                return Ok(ScanResult {
-                    provider: None,
-                    duration: 0.0,
-                    source_seconds: 0.0,
-                    probe_seconds: started.elapsed().as_secs_f64(),
-                    detections: None,
-                    error: Some(format!(
-                        "ffprobe duration probe failed for {}: {e}",
-                        job.source.path.display()
-                    )),
-                    ..ScanResult::default()
-                })
+                return Ok((
+                    ScanResult {
+                        provider: None,
+                        duration: 0.0,
+                        source_seconds: 0.0,
+                        probe_seconds: started.elapsed().as_secs_f64(),
+                        detections: None,
+                        error: Some(format!(
+                            "ffprobe duration probe failed for {}: {e}",
+                            job.source.path.display()
+                        )),
+                        ..ScanResult::default()
+                    },
+                    None,
+                ))
             }
             Err(e) => return Err(e.to_string()),
         };
+        let duration = meta.duration;
+        let codec_name = meta.codec_name;
         let probe_seconds = started.elapsed().as_secs_f64();
         let mut backend = match scan_adapter::backend(&job.source, tools, engine) {
             Ok(b) => b,
             Err(e) if is_unreadable(&e) => {
-                return Ok(ScanResult {
-                    provider: None,
-                    duration,
-                    source_seconds: 0.0,
-                    probe_seconds,
-                    detections: None,
-                    error: Some(e.to_string()),
-                    ..ScanResult::default()
-                })
+                return Ok((
+                    ScanResult {
+                        provider: None,
+                        duration,
+                        source_seconds: 0.0,
+                        probe_seconds,
+                        detections: None,
+                        error: Some(e.to_string()),
+                        ..ScanResult::default()
+                    },
+                    codec_name,
+                ))
             }
             Err(e) => return Err(e.to_string()),
         };
         let rules = crate::events::language_profile(job.source.language.code())?;
         match scanner::detect_events(&mut backend, &rules, duration, &job.candidates, &job.config) {
-            Ok(report) => Ok(ScanResult {
-                provider: None,
-                duration,
-                probe_seconds,
-                source_seconds: 0.0,
-                detections: Some(scan_adapter::planning_detections(report.detections)?),
-                current_stats: Some(report.stats),
-                current_work: Some(report.work),
-                error: None,
-            }),
+            Ok(report) => Ok((
+                ScanResult {
+                    provider: None,
+                    duration,
+                    probe_seconds,
+                    source_seconds: 0.0,
+                    detections: Some(scan_adapter::planning_detections(report.detections)?),
+                    current_stats: Some(report.stats),
+                    current_work: Some(report.work),
+                    error: None,
+                },
+                codec_name,
+            )),
             Err(e)
                 if scanner::ScanBackend::failure_kind(&backend)
                     == scanner::ScanFailureKind::SourceUnreadable =>
             {
-                Ok(ScanResult {
-                    provider: None,
-                    duration,
-                    source_seconds: 0.0,
-                    probe_seconds,
-                    detections: None,
-                    error: Some(e),
-                    ..ScanResult::default()
-                })
+                Ok((
+                    ScanResult {
+                        provider: None,
+                        duration,
+                        source_seconds: 0.0,
+                        probe_seconds,
+                        detections: None,
+                        error: Some(e),
+                        ..ScanResult::default()
+                    },
+                    codec_name,
+                ))
             }
             Err(e) => Err(e),
         }
@@ -560,15 +580,6 @@ mod production {
         }
         let ffmpeg_version = tools.version_token();
         let mut codec_counts = BTreeMap::<String, usize>::new();
-        for source in &inputs.sources {
-            *codec_counts
-                .entry(
-                    tools
-                        .source_codec(&source.path)
-                        .unwrap_or_else(|| "unknown".into()),
-                )
-                .or_default() += 1;
-        }
         let total = inputs.sources.len();
         progress(0, total, jobs);
         phases.enter(Phase::Scan, started.elapsed().as_secs_f64());
@@ -580,6 +591,7 @@ mod production {
         let (mut cache_hits, mut cache_misses) = (0usize, 0usize);
         let (mut cache_read_seconds, mut cache_write_seconds) = (0.0, 0.0);
         let mut completed = 0;
+        let mut ocr_scanned_count = 0usize;
         for (index, source) in inputs.sources.iter().enumerate() {
             let config = scan_adapter::source_config(&c, source, candidates_path.as_deref());
             config.validate()?;
@@ -596,103 +608,12 @@ mod production {
                 .cloned()
                 .unwrap_or_default();
             times.sort_by(f64::total_cmp);
-            let key = if cache_dir.is_some() {
-                Some(
-                    persistent_cache::cache_key(
-                        &source.path,
-                        &json!({"config":config,"candidate_times":times}),
-                        &settings.identity,
-                    )
-                    .map_err(|e| e.to_string())?,
-                )
-            } else {
-                None
-            };
-            let name = source
-                .path
-                .file_name()
-                .unwrap()
-                .to_string_lossy()
-                .into_owned();
-            if let (Some(dir), Some(key)) = (&cache_dir, &key) {
-                let read_started = Instant::now();
-                let cached = persistent_cache::read::<CachedScan>(dir, key);
-                cache_read_seconds += read_started.elapsed().as_secs_f64();
-                if let Some(mut cached) = cached {
-                    if let Some(provider) = &mut cached.provider {
-                        if let Some(object) = provider.as_object_mut() {
-                            object.remove("source");
-                        }
-                        provider["source_index"] = json!(index + 1);
-                        provider["provider_mode"] = json!(c.ocr_provider.code());
-                        if let Some(reason) = provider["fallback_reason"].as_str() {
-                            provider["fallback_reason"] = json!(
-                                crate::provider_diagnostics::redact(reason, &settings.model_dir)
-                            );
-                        }
-                        provider["cache_hit"] = json!(true);
-                    }
-                    let detections = cached.detections;
-                    let probe = Instant::now();
-                    let duration = if let Some(d) = detections.first() {
-                        Ok(d.duration_sec)
-                    } else {
-                        tools.duration_sec(&source.path)
-                    };
-                    let probe_seconds = if detections.is_empty() {
-                        probe.elapsed().as_secs_f64()
-                    } else {
-                        0.0
-                    };
-                    results[index] = Some(match duration {
-                        Ok(duration) => ScanResult {
-                            provider: cached.provider,
-                            duration,
-                            source_seconds: 0.0,
-                            probe_seconds,
-                            detections: Some(detections),
-                            error: None,
-                            ..ScanResult::default()
-                        },
-                        Err(e) if is_unreadable(&e) => ScanResult {
-                            provider: cached.provider,
-                            duration: 0.0,
-                            source_seconds: 0.0,
-                            probe_seconds,
-                            detections: None,
-                            error: Some(format!(
-                                "ffprobe duration probe failed for {}: {e}",
-                                source.path.display()
-                            )),
-                            ..ScanResult::default()
-                        },
-                        Err(e) => return Err(e.to_string()),
-                    });
-                    cache_status.insert(name, "hit".to_string());
-                    cache_hits += 1;
-                    cached_sources[index] = true;
-                    completed += 1;
-                    progress(completed, total, jobs);
-                    continue;
-                }
-                cache_misses += 1;
-            }
-            cache_status.insert(
-                name,
-                if cache_dir.is_some() {
-                    "miss"
-                } else {
-                    "disabled"
-                }
-                .into(),
-            );
             queue.push((
                 index,
                 ScanJob {
                     source: source.clone(),
                     config,
                     candidates: times,
-                    cache_key: key,
                 },
             ));
         }
@@ -709,9 +630,86 @@ mod production {
             crate::cancellation::is_cancelled,
             HashMap::<&'static str, _>::new,
             |engines, index, job| {
+                let mut read_seconds = 0.0;
+                let cache_key = if let Some(dir) = &cache_dir {
+                    let key = persistent_cache::cache_key(
+                        &job.source.path,
+                        &json!({"config": &job.config, "candidate_times": &job.candidates}),
+                        &settings.identity,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    let read_started = Instant::now();
+                    let cached = persistent_cache::read::<CachedScan>(dir, &key);
+                    read_seconds = read_started.elapsed().as_secs_f64();
+                    if let Some(mut cached) = cached {
+                        if let Some(provider) = &mut cached.provider {
+                            if let Some(object) = provider.as_object_mut() {
+                                object.remove("source");
+                            }
+                            provider["source_index"] = json!(index + 1);
+                            provider["provider_mode"] = json!(mode.code());
+                            if let Some(reason) = provider["fallback_reason"].as_str() {
+                                provider["fallback_reason"] =
+                                    json!(crate::provider_diagnostics::redact(
+                                        reason,
+                                        &settings.model_dir
+                                    ));
+                            }
+                            provider["cache_hit"] = json!(true);
+                        }
+                        let detections = cached.detections;
+                        let probe = Instant::now();
+                        let duration = if let Some(d) = detections.first() {
+                            Ok(d.duration_sec)
+                        } else {
+                            tools.duration_sec(&job.source.path)
+                        };
+                        let probe_seconds = if detections.is_empty() {
+                            probe.elapsed().as_secs_f64()
+                        } else {
+                            0.0
+                        };
+                        let result = match duration {
+                            Ok(duration) => ScanResult {
+                                provider: cached.provider,
+                                duration,
+                                source_seconds: 0.0,
+                                probe_seconds,
+                                detections: Some(detections),
+                                error: None,
+                                ..ScanResult::default()
+                            },
+                            Err(e) if is_unreadable(&e) => ScanResult {
+                                provider: cached.provider,
+                                duration: 0.0,
+                                source_seconds: 0.0,
+                                probe_seconds,
+                                detections: None,
+                                error: Some(format!(
+                                    "ffprobe duration probe failed for {}: {e}",
+                                    job.source.path.display()
+                                )),
+                                ..ScanResult::default()
+                            },
+                            Err(e) => return Err(e.to_string()),
+                        };
+                        let codec_name = tools.source_codec(&job.source.path);
+                        return Ok(WorkerScanOutput {
+                            result,
+                            codec_name,
+                            cache_hit: true,
+                            cache_read_seconds: read_seconds,
+                            cache_write_seconds: 0.0,
+                        });
+                    }
+                    Some(key)
+                } else {
+                    None
+                };
+
                 let source_started = Instant::now();
                 let mut provider = None;
-                let result: Result<ScanResult, String> = (|| {
+                let result: Result<(ScanResult, Option<String>), String> = (|| {
                     let lang = if job.source.language.code() == "en" {
                         "en"
                     } else {
@@ -733,15 +731,14 @@ mod production {
                     provider = Some(
                         json!({"source_index":index + 1,"provider_mode":mode.code(),"provider_requested":crate::provider_name(info.requested),"provider_actual":crate::provider_name(info.provider),"device_id":info.device_id,"model_version":settings.manifest.model_version,"fallback_reason":info.fallback_reason.as_deref().map(|reason| crate::provider_diagnostics::redact(reason, &settings.model_dir)),"cache_hit":false}),
                     );
-                    let mut result = scan_result?;
+                    let (mut result, codec_name) = scan_result?;
                     result.provider = provider.clone();
-                    Ok(result)
+                    Ok((result, codec_name))
                 })();
                 let mut write_seconds = 0.0;
-                let result = result.and_then(|mut r| {
+                let result = result.and_then(|(mut r, codec_name)| {
                     r.source_seconds = source_started.elapsed().as_secs_f64();
-                    if let (Some(dir), Some(key), Some(d)) =
-                        (&cache_dir, &job.cache_key, &r.detections)
+                    if let (Some(dir), Some(key), Some(d)) = (&cache_dir, &cache_key, &r.detections)
                     {
                         let t = Instant::now();
                         persistent_cache::write(
@@ -755,7 +752,13 @@ mod production {
                         .map_err(|e| e.to_string())?;
                         write_seconds = t.elapsed().as_secs_f64();
                     }
-                    Ok((r, write_seconds))
+                    Ok(WorkerScanOutput {
+                        result: r,
+                        codec_name,
+                        cache_hit: false,
+                        cache_read_seconds: read_seconds,
+                        cache_write_seconds: write_seconds,
+                    })
                 });
                 if verbose_enabled {
                     if let Err(error) = &result {
@@ -780,10 +783,33 @@ mod production {
                 result
             },
             |index, outcome| {
+                let name = inputs.sources[index]
+                    .path
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned();
                 match outcome {
-                    ScanWorkerOutcome::Ok((result, write)) => {
-                        cache_write_seconds += write;
-                        results[index] = Some(result);
+                    ScanWorkerOutcome::Ok(output) => {
+                        *codec_counts
+                            .entry(output.codec_name.unwrap_or_else(|| "unknown".into()))
+                            .or_default() += 1;
+                        cache_read_seconds += output.cache_read_seconds;
+                        cache_write_seconds += output.cache_write_seconds;
+                        if output.cache_hit {
+                            cache_status.insert(name, "hit".to_string());
+                            cache_hits += 1;
+                            cached_sources[index] = true;
+                        } else {
+                            if cache_dir.is_some() {
+                                cache_status.insert(name, "miss".to_string());
+                                cache_misses += 1;
+                            } else {
+                                cache_status.insert(name, "disabled".to_string());
+                            }
+                            ocr_scanned_count += 1;
+                        }
+                        results[index] = Some(output.result);
                     }
                     ScanWorkerOutcome::Err(e) => {
                         if scan_error.is_none() {
@@ -820,7 +846,7 @@ mod production {
             .into_iter()
             .map(|(_, value)| value)
             .collect();
-        let active_ocr_workers = jobs.min(queue.len());
+        let active_ocr_workers = jobs.min(ocr_scanned_count);
         phases.enter(Phase::Planning, started.elapsed().as_secs_f64());
         let mut telemetry_current = reports::ScanTelemetry::default();
         let mut telemetry_historical = HistoricalSnapshotTelemetry::default();
