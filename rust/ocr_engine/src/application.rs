@@ -2,6 +2,25 @@
 use crate::{config::Config, output_files::OutputPaths, source_files};
 use std::collections::{BTreeMap, HashMap};
 
+/// Unified CLI exit codes.
+pub const EXIT_SUCCESS: u8 = 0;
+pub const EXIT_RUNTIME_ERROR: u8 = 1;
+pub const EXIT_USAGE_ERROR: u8 = 2;
+pub const EXIT_NO_MATCH: u8 = 3;
+pub const EXIT_ALL_UNREADABLE: u8 = 4;
+pub const EXIT_CANCELLED: u8 = crate::cancellation::EXIT_CODE_CANCELLED;
+
+/// Classify the exit code of a normally completed run.
+pub fn classify_exit_code(total: usize, included: usize, unreadable: usize) -> u8 {
+    if total > 0 && unreadable == total {
+        EXIT_ALL_UNREADABLE
+    } else if included == 0 {
+        EXIT_NO_MATCH
+    } else {
+        EXIT_SUCCESS
+    }
+}
+
 /// Partition uncached scan candidates so identical content/config cache keys
 /// within the same batch are scanned once and reused by subsequent sources.
 #[derive(Debug, PartialEq, Eq)]
@@ -606,6 +625,7 @@ mod production {
         profile_line(c, index, total, source, "SKIP", d, t)
     }
     pub fn run(c: Config) -> Result<u8, String> {
+        crate::cancellation::set_phase(crate::cancellation::CancelPhase::Startup);
         crate::cancellation::check()?;
         let started = Instant::now();
         let mut phases = PhaseTimings::default();
@@ -661,6 +681,7 @@ mod production {
         let total = inputs.sources.len();
         progress(0, total, jobs);
         phases.enter(Phase::Scan, started.elapsed().as_secs_f64());
+        crate::cancellation::set_phase(crate::cancellation::CancelPhase::Scan);
         let mut cached_sources = vec![false; total];
         let mut source_scan_configs = Vec::new();
         let mut results: Vec<Option<ScanResult>> = vec![None; total];
@@ -1033,6 +1054,7 @@ mod production {
             .collect();
         let active_ocr_workers = jobs.min(ocr_scanned_count);
         phases.enter(Phase::Planning, started.elapsed().as_secs_f64());
+        crate::cancellation::set_phase(crate::cancellation::CancelPhase::Planning);
         let mut telemetry_current = reports::ScanTelemetry::default();
         let mut telemetry_historical = HistoricalSnapshotTelemetry::default();
         for (index, result) in results.iter().enumerate() {
@@ -1124,6 +1146,7 @@ mod production {
                 early_skips.push(skipped);
             }
             phases.enter(Phase::Dedupe, started.elapsed().as_secs_f64());
+            crate::cancellation::set_phase(crate::cancellation::CancelPhase::Dedupe);
             let dedupe_candidates: usize = prepared
                 .iter()
                 .flat_map(|(_, ds)| ds.iter())
@@ -1150,6 +1173,7 @@ mod production {
             dedupe_work = json!(work);
             progress_phase_done("dedupe", dedupe_candidates, dedupe_workers)?;
             phases.enter(Phase::Planning, started.elapsed().as_secs_f64());
+            crate::cancellation::set_phase(crate::cancellation::CancelPhase::Planning);
             // Final grouping, sequence numbers and destinations are fixed for the
             // whole run before any encoding. Keep source and per-source plan order.
             let mut duplicate_skips = vec![Vec::new(); total];
@@ -1206,6 +1230,7 @@ mod production {
                 planned.push(tasks);
             }
             phases.enter(Phase::Trim, started.elapsed().as_secs_f64());
+            crate::cancellation::set_phase(crate::cancellation::CancelPhase::Trim);
             let trim_total_clips: usize = planned.iter().map(|tasks| tasks.len()).sum();
             trim_workers = if trim_total_clips > 0 && !c.dry_run {
                 if c.trim_jobs == "2" {
@@ -1466,9 +1491,11 @@ mod production {
             // Keep the historical CSV failure gate before merge/archive, but charge
             // this reporting interval only to reporting, not to trim or merge.
             phases.enter(Phase::Reporting, started.elapsed().as_secs_f64());
+            crate::cancellation::set_phase(crate::cancellation::CancelPhase::Reporting);
             reports::write_records(&paths.directory, &run_id, &records, &cache_status)
                 .map_err(|e| e.to_string())?;
             phases.enter(Phase::Merge, started.elapsed().as_secs_f64());
+            crate::cancellation::set_phase(crate::cancellation::CancelPhase::Merge);
             if c.merge_enabled(inputs.single_file) {
                 // Build the actual output list only when there are clips and not a dry-run.
                 let outputs: Vec<_> = if !clips.is_empty() && !c.dry_run {
@@ -1545,6 +1572,7 @@ mod production {
                 progress_phase_skipped("merge", "disabled", 0);
             }
             phases.enter(Phase::Archive, started.elapsed().as_secs_f64());
+            crate::cancellation::set_phase(crate::cancellation::CancelPhase::Archive);
             if c.move_originals && !c.dry_run {
                 crate::cancellation::check()?;
                 let (dir, moved, failed) =
@@ -1557,6 +1585,7 @@ mod production {
             Ok(())
         })();
         phases.enter(Phase::Reporting, started.elapsed().as_secs_f64());
+        crate::cancellation::set_phase(crate::cancellation::CancelPhase::Reporting);
         let included = records.iter().filter(|r| r["Status"] == "included").count();
         let trim_failed = records
             .iter()
@@ -1669,11 +1698,9 @@ mod production {
             }
         }
         Ok(if trim_failed > 0 {
-            1
-        } else if included == 0 {
-            2
+            EXIT_RUNTIME_ERROR
         } else {
-            0
+            classify_exit_code(total, included, unreadable)
         })
     }
 }
@@ -1682,6 +1709,17 @@ mod production {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn classify_exit_code_distinguishes_success_no_match_and_all_unreadable() {
+        assert_eq!(classify_exit_code(2, 1, 0), EXIT_SUCCESS);
+        assert_eq!(classify_exit_code(2, 1, 1), EXIT_SUCCESS);
+        assert_eq!(classify_exit_code(2, 0, 0), EXIT_NO_MATCH);
+        assert_eq!(classify_exit_code(2, 0, 1), EXIT_NO_MATCH);
+        assert_eq!(classify_exit_code(0, 0, 0), EXIT_NO_MATCH);
+        assert_eq!(classify_exit_code(2, 0, 2), EXIT_ALL_UNREADABLE);
+        assert_eq!(classify_exit_code(1, 0, 1), EXIT_ALL_UNREADABLE);
+    }
 
     #[test]
     fn format_panic_payload_handles_str_string_and_other() {

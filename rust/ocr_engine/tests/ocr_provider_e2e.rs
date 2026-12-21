@@ -7,7 +7,7 @@ use std::{
 };
 fn summary(o: &Output) -> Value {
     assert!(
-        o.status.success() || o.status.code() == Some(2),
+        o.status.success() || o.status.code() == Some(3),
         "CLI failed: {}",
         String::from_utf8_lossy(&o.stderr)
     );

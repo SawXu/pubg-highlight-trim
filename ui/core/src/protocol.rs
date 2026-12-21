@@ -120,10 +120,12 @@ impl RunState {
         self.outcome = Some(
             if cleanup_error.is_some() {
                 "cleanup-failed"
-            } else if cancelled {
+            } else if cancelled || code == 130 {
                 "cancelled"
-            } else if ![0, 2].contains(&code) || self.summary.is_none() {
+            } else if ![0, 3, 4].contains(&code) || self.summary.is_none() {
                 "failed"
+            } else if code == 4 {
+                "all-unreadable"
             } else {
                 let s = self.summary.as_ref().unwrap();
                 let n = s["unreadable_count"].as_u64().unwrap_or(0);
@@ -134,10 +136,10 @@ impl RunState {
                     } else {
                         "partial-unreadable"
                     }
-                } else if self.included > 0 {
-                    "success"
-                } else {
+                } else if code == 3 || self.included == 0 {
                     "no-events"
+                } else {
+                    "success"
                 }
             }
             .into(),
