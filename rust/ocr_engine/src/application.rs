@@ -637,14 +637,7 @@ mod production {
         settings.threads = settings
             .threads
             .min((cpu / jobs.min(inputs.sources.len())).max(1));
-        let cache_dir = if c.no_fast_path {
-            None
-        } else {
-            c.cache_dir.clone().or_else(|| {
-                c.fast_path
-                    .then(|| inputs.base_folder.join(".pubg_highlight_trim_cache"))
-            })
-        };
+        let cache_dir = c.effective_cache_dir(&inputs.base_folder);
         let full_scan = match c.scan_mode {
             crate::config::ScanMode::Fast => false,
             crate::config::ScanMode::Full => true,

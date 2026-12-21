@@ -28,6 +28,7 @@ fn independent_ocr_trim_jobs_and_all_switches_reach_cli() {
     for pair in [
         ["--target", "both"],
         ["--game-lang", "zh-Hant"],
+        ["--scan-mode", "fast"],
         ["--jobs", "4"],
         ["--trim-jobs", "2"],
         ["--before", "5"],
@@ -37,8 +38,11 @@ fn independent_ocr_trim_jobs_and_all_switches_reach_cli() {
     ] {
         assert!(args.windows(2).any(|a| a == pair), "{pair:?}")
     }
+    assert!(
+        !args.iter().any(|a| a == "--fast-path"),
+        "scan_mode=fast must not implicitly emit --fast-path"
+    );
     for f in [
-        "--fast-path",
         "--split-merge-by-target",
         "--recursive",
         "--scan-only",
