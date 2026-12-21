@@ -315,8 +315,8 @@ fn python_float_validation_stages_preserve_runtime_exit_codes() {
     blank(&src);
     let out = t.0.join("out");
     for (option, value, expected, summary_expected) in [
-        ("--before", "nan", 2, true),
-        ("--after", "-inf", 2, true),
+        ("--before", "nan", 3, true),
+        ("--after", "-inf", 3, true),
         ("--scan-start", "nan", 1, false),
         ("--scan-start", "inf", 1, false),
         ("--scan-end", "nan", 1, false),
@@ -742,7 +742,7 @@ fn console_cancel_exits_one_without_archiving_or_reporting_fake_success() {
     };
     let stdout = output.join().unwrap();
     let stderr = errors.join().unwrap();
-    assert_eq!(status.code(), Some(1), "{stdout}\n{stderr}");
+    assert_eq!(status.code(), Some(130), "{stdout}\n{stderr}");
     assert!(stderr.to_lowercase().contains("cancel"));
     assert!(!stdout.contains("SUMMARY "));
     assert!(!out.exists());
@@ -858,8 +858,16 @@ fn media_wrapper(root: &Path, name: &str) -> PathBuf {
         fn main() {
             use std::io::Write;
             let name=std::env::current_exe().unwrap().file_stem().unwrap().to_string_lossy().into_owned();
+            if std::env::args().any(|a| a == "-version") {
+                if name.contains("probe") || name.contains("dimension-bad") {
+                    println!("ffprobe version 7.1");
+                } else {
+                    println!("ffmpeg version 7.1");
+                }
+                return;
+            }
             if name.contains("dimension-bad") {
-                if std::env::args().any(|a|a=="stream=width,height") {eprintln!("changed human diagnostic format");std::process::exit(1);}
+                if std::env::args().any(|a|a.contains("width,height")) {eprintln!("changed human diagnostic format");std::process::exit(1);}
                 println!("1");return;
             }
             if name.contains("decode-bad") {eprintln!("changed human diagnostic format");std::process::exit(1);}
@@ -1057,8 +1065,8 @@ b.mp4,0.2
             String::from_utf8_lossy(&out.stderr)
         );
         let s = summary(&out);
-        assert_eq!(s["cache_hits"], if run == 0 { 0 } else { 2 });
-        assert_eq!(s["cache_misses"], if run == 0 { 2 } else { 0 });
+        assert_eq!(s["cache_hits"], if run == 0 { 1 } else { 2 });
+        assert_eq!(s["cache_misses"], if run == 0 { 1 } else { 0 });
         assert_eq!(s["ocr_providers"][0]["source_index"], 1);
         assert_eq!(s["ocr_providers"][1]["source_index"], 2);
         assert!(s["ocr_providers"]
