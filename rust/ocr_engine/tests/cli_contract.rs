@@ -86,6 +86,13 @@ fn assert_config_matches_expected(
                     assert_eq!(obj["merge"], *expected_val, "{context}: merge");
                 }
             }
+            "sampling_mode" => {
+                let actual = serde_json::to_value(config.effective_sampling()).unwrap();
+                assert_eq!(
+                    actual, *expected_val,
+                    "{context}: sampling_mode -> effective_sampling()"
+                );
+            }
             other => {
                 assert!(
                     obj.contains_key(other),

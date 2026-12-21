@@ -112,6 +112,14 @@ fn invalid_roi_and_mutually_exclusive_fast_paths_are_usage_errors() {
     for args in [
         vec!["missing.mp4", "--roi", "0.7,0,0.3,1"],
         vec!["missing.mp4", "--fast-path", "--no-fast-path"],
+        vec!["missing.mp4", "--cache-dir", "cache", "--no-fast-path"],
+        vec!["missing.mp4", "--fast-path", "--sampling-mode", "fixed"],
+        vec![
+            "missing.mp4",
+            "--no-fast-path",
+            "--sampling-mode",
+            "adaptive",
+        ],
         vec![
             "missing.mp4",
             "--no-brightness-gate",
@@ -126,7 +134,13 @@ fn invalid_roi_and_mutually_exclusive_fast_paths_are_usage_errors() {
         ],
         vec!["missing.mp4", "--adaptive-step=-1"],
     ] {
-        assert_eq!(invoke(&args).status.code(), Some(2));
+        let out = invoke(&args);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected exit 2 for {args:?}, stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 }
 #[test]

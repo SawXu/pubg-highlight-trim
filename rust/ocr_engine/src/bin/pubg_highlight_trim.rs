@@ -14,6 +14,10 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if let Err(e) = c.validate_args() {
+        eprintln!("{e}");
+        return ExitCode::from(2);
+    }
     if let Some(path) = c.candidate_csv.as_deref() {
         if let Err(e) = pubg_ocr_engine::source_files::validate_candidate_csv(path) {
             eprintln!("ERROR {e}");

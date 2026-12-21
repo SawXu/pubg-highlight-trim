@@ -185,7 +185,6 @@ impl RunOptions {
         }
         a.push(if self.merge { "--merge" } else { "--no-merge" }.into());
         for (yes, flag) in [
-            (self.scan_mode == "fast", "--fast-path"),
             (self.merge && self.target().1, "--split-merge-by-target"),
             (self.recursive, "--recursive"),
             (self.scan_only, "--scan-only"),

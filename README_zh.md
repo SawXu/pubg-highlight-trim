@@ -109,9 +109,9 @@ HDR PQ/HLG 默认在线性光空间进行色调映射，输出 SDR BT.709 H.264 
 | `--verbose` | 关 | 打印启动配置和第三方 OCR 诊断；默认输出会抑制依赖库噪声 |
 | `--quiet` | 关 | 静默模式：隐藏 stdout 上的逐源 `INCLUDE`/`SKIP`/`PROFILE` 输出，仅保留 `PROGRESS` 与 `SUMMARY` |
 | `--profile` | 关 | 打印逐源耗时和最终阶段耗时；不加此参数也会写入 `profile.json` |
-| `--fast-path` | 关 | 启用 `adaptive` 采样（覆盖 `--sampling-mode`），并在未指定 `--cache-dir` 时默认启用 `<输入根目录>\.pubg_highlight_trim_cache` 持久化缓存；与 `--no-fast-path` 互斥 |
-| `--no-fast-path` | 关 | 强制使用 `fixed` 采样（覆盖 `--sampling-mode`），并彻底禁用持久化扫描缓存（即使同时指定了 `--cache-dir` 也会被忽略）；与 `--fast-path` 互斥 |
-| `--cache-dir` | 无 | 持久化 OCR 扫描缓存目录；默认关闭（除非开启 `--fast-path`），且在指定 `--no-fast-path` 时被忽略 |
+| `--fast-path` | 关 | 便捷宏：启用 `adaptive` 采样并在未指定 `--cache-dir` 时默认启用 `<输入根目录>\.pubg_highlight_trim_cache` 持久化缓存；与 `--no-fast-path` 和 `--sampling-mode fixed` 互斥 |
+| `--no-fast-path` | 关 | 便捷宏：强制使用 `fixed` 采样并禁用持久化扫描缓存；与 `--fast-path`、`--sampling-mode adaptive` 和 `--cache-dir` 互斥 |
+| `--cache-dir` | 无 | 持久化 OCR 扫描缓存目录（可独立于 `--fast-path` 使用）；默认关闭（除非开启 `--fast-path`）；与 `--no-fast-path` 互斥 |
 | `--jobs` | `auto` | 根据视频数量、CPU 和可用内存自动选择 1 或 2 个 OCR worker；用 `1` 关闭并行，也可手动覆盖 |
 | `--trim-jobs` | `auto` | 独立的 Trim 并行度，仅接受 `auto`、`1`、`2`；auto 保守选 1，实际不超过计划片段数；dry-run/无片段为 0 |
 | `--ffmpeg` / `--ffprobe` | 自动 | 显式指定 ffmpeg.exe / ffprobe.exe 路径 |
@@ -128,7 +128,7 @@ OCR 选项（进阶）：
 | `--coarse-step` | `4.0` | 粗扫描帧间隔（秒） |
 | `--candidate-lookback` / `--candidate-lookahead` | `8.0` / `0.5` | 候选提示前后的时间窗口 |
 | `--candidate-step` | `4.0` | 候选扫描帧间隔（秒） |
-| `--sampling-mode` | `fixed` | 帧采样策略：`fixed` 或 `adaptive`（会被 `--fast-path` / `--no-fast-path` 覆盖） |
+| `--sampling-mode` | `fixed` | 帧采样策略：`fixed` 或 `adaptive`（可独立于 `--cache-dir` 使用；开启 `--fast-path` 时默认为 `adaptive`；与 `--fast-path` / `--no-fast-path` 显式冲突时以退出码 2 报错） |
 | `--adaptive-step` | `0.5` | 粗扫描命中后自适应采样间隔（秒） |
 | `--adaptive-window` | `2.0` | 粗扫描命中后的前向自适应采样窗口（秒） |
 | `--ocr-max-calls` | 无 | 单个源视频的最大 OCR 调用次数（省略则不限） |

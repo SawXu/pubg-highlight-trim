@@ -117,9 +117,9 @@ Run `pubg-highlight-trim --help` to see all options.
 | `--verbose` | off | Print startup settings and third-party OCR diagnostics; default output suppresses library noise |
 | `--quiet` | off | Suppress per-source `INCLUDE`/`SKIP`/`PROFILE` lines on stdout, keeping only `PROGRESS` and `SUMMARY` |
 | `--profile` | off | Print per-source timings and final stage timings; `profile.json` is written even without this flag |
-| `--fast-path` | off | Enable adaptive sampling (overrides `--sampling-mode`) and default persistent scan cache at `<input_base>\.pubg_highlight_trim_cache` unless `--cache-dir` is set; conflicts with `--no-fast-path` |
-| `--no-fast-path` | off | Force `fixed` sampling (overrides `--sampling-mode`) and disable persistent scan caching even if `--cache-dir` is set; conflicts with `--fast-path` |
-| `--cache-dir` | none | Directory for persistent OCR scan cache; disabled by default unless `--fast-path` is set, and ignored when `--no-fast-path` is set |
+| `--fast-path` | off | Convenience preset: enable `adaptive` sampling and default persistent scan cache at `<input_base>\.pubg_highlight_trim_cache` unless `--cache-dir` is set; conflicts with `--no-fast-path` and `--sampling-mode fixed` |
+| `--no-fast-path` | off | Convenience preset: force `fixed` sampling and disable persistent scan caching; conflicts with `--fast-path`, `--sampling-mode adaptive`, and `--cache-dir` |
+| `--cache-dir` | none | Directory for persistent OCR scan cache (independent of `--fast-path`); disabled by default unless `--fast-path` is set; conflicts with `--no-fast-path` |
 | `--jobs` | `auto` | Automatically use 1 or 2 per-video OCR workers based on source count, CPU, and available memory; use `1` to disable or a number to override |
 | `--trim-jobs` | `auto` | Independent Trim concurrency: `auto`, `1`, or `2`; auto conservatively selects 1, capped by planned clip count; dry-run/no-clips uses 0 |
 | `--ffmpeg` / `--ffprobe` | auto | Explicit path to ffmpeg.exe / ffprobe.exe |
@@ -136,7 +136,7 @@ OCR options (advanced):
 | `--coarse-step` | `4.0` | Seconds between coarse-scan frames |
 | `--candidate-lookback` / `--candidate-lookahead` | `8.0` / `0.5` | Time window around candidate hints |
 | `--candidate-step` | `4.0` | Seconds between candidate-scan frames |
-| `--sampling-mode` | `fixed` | Frame sampling strategy: `fixed` or `adaptive` (overridden by `--fast-path` / `--no-fast-path`) |
+| `--sampling-mode` | `fixed` | Frame sampling strategy: `fixed` or `adaptive` (independent of `--cache-dir`; defaults to `adaptive` with `--fast-path`; explicit conflicts with `--fast-path` / `--no-fast-path` exit with code 2) |
 | `--adaptive-step` | `0.5` | Seconds between samples after a coarse target hit; keeps event confirmation at 0.5-second precision |
 | `--adaptive-window` | `2.0` | Forward window after a coarse target hit to sample adaptively; backward confirmation uses refine |
 | `--ocr-max-calls` | none | Maximum number of OCR calls per source video (unlimited if omitted) |

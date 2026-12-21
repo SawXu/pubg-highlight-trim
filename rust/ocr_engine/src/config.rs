@@ -324,20 +324,20 @@ pub struct Config {
     /// Frame sampling interval in seconds during event refinement.
     #[arg(long, default_value = "0.5", value_parser = positive, allow_hyphen_values = true, help_heading = "Scan")]
     pub refine_step: f64,
-    /// Frame sampling strategy: fixed interval or adaptive step.
-    #[arg(long, value_enum, default_value = "fixed", help_heading = "Scan")]
-    pub sampling_mode: SamplingMode,
+    /// Frame sampling strategy: fixed interval or adaptive step (defaults to fixed, or adaptive with --fast-path).
+    #[arg(long, value_enum, help_heading = "Scan")]
+    pub sampling_mode: Option<SamplingMode>,
     /// Sampling interval in seconds used in adaptive mode near activity.
     #[arg(long, default_value = "0.5", value_parser = positive, help_heading = "Scan")]
     pub adaptive_step: f64,
     /// Window radius in seconds around activity for adaptive sampling.
     #[arg(long, default_value = "2", value_parser = nonnegative, help_heading = "Scan")]
     pub adaptive_window: f64,
-    /// Enable adaptive sampling (--sampling-mode adaptive); conflicts with --no-fast-path.
+    /// Convenience preset: enable adaptive sampling and default persistent scan cache; conflicts with --no-fast-path and --sampling-mode fixed.
     #[arg(long, conflicts_with = "no_fast_path", help_heading = "Scan")]
     pub fast_path: bool,
-    /// Force fixed sampling (--sampling-mode fixed) and disable persistent scan cache.
-    #[arg(long, help_heading = "Scan")]
+    /// Convenience preset: force fixed sampling and disable persistent scan cache; conflicts with --fast-path, --sampling-mode adaptive, and --cache-dir.
+    #[arg(long, conflicts_with = "cache_dir", help_heading = "Scan")]
     pub no_fast_path: bool,
     /// Maximum number of frames to evaluate during refinement per event.
     #[arg(long, help_heading = "Scan")]
@@ -392,8 +392,8 @@ pub struct Config {
     )]
     pub brightness_gate_mode: Option<GateMode>,
 
-    /// Directory for persistent OCR scan cache (disabled when --no-fast-path is set).
-    #[arg(long, help_heading = "Cache & Tools")]
+    /// Directory for persistent OCR scan cache (independent of --fast-path; conflicts with --no-fast-path).
+    #[arg(long, conflicts_with = "no_fast_path", help_heading = "Cache & Tools")]
     pub cache_dir: Option<PathBuf>,
     /// Path to the ffmpeg executable (defaults to bundled or PATH lookup).
     #[arg(long, help_heading = "Cache & Tools")]
@@ -425,13 +425,38 @@ impl Config {
     pub fn split_targets(&self) -> bool {
         self.split_merge_by_target && self.target == Target::Both
     }
+    pub fn validate_args(&self) -> Result<(), String> {
+        if self.fast_path && self.sampling_mode == Some(SamplingMode::Fixed) {
+            return Err(
+                "error: the argument '--fast-path' cannot be used with '--sampling-mode fixed'"
+                    .into(),
+            );
+        }
+        if self.no_fast_path && self.sampling_mode == Some(SamplingMode::Adaptive) {
+            return Err(
+                "error: the argument '--no-fast-path' cannot be used with '--sampling-mode adaptive'"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
     pub fn effective_sampling(&self) -> SamplingMode {
-        if self.fast_path {
+        if let Some(mode) = self.sampling_mode {
+            mode
+        } else if self.fast_path {
             SamplingMode::Adaptive
-        } else if self.no_fast_path {
-            SamplingMode::Fixed
         } else {
-            self.sampling_mode
+            SamplingMode::Fixed
+        }
+    }
+    pub fn effective_cache_dir(&self, base_folder: &std::path::Path) -> Option<PathBuf> {
+        if self.no_fast_path {
+            None
+        } else {
+            self.cache_dir.clone().or_else(|| {
+                self.fast_path
+                    .then(|| base_folder.join(".pubg_highlight_trim_cache"))
+            })
         }
     }
     pub fn effective_brightness_gate_mode(&self) -> GateMode {
@@ -616,5 +641,88 @@ mod tests {
                 .expect("--merge <path> <input> should parse");
         assert_eq!(with_space.merge, Some(Some(PathBuf::from("out.mp4"))));
         assert_eq!(with_space.input, Some(PathBuf::from("video.mp4")));
+    }
+
+    #[test]
+    fn fast_path_sampling_mode_and_cache_dir_conflicts_and_decoupling() {
+        use super::SamplingMode;
+        let base = PathBuf::from("base");
+
+        // Explicit --cache-dir with --no-fast-path is a clap ArgumentConflict.
+        let err = Config::try_parse_from([
+            "pubg-highlight-trim",
+            "--cache-dir",
+            "cache",
+            "--no-fast-path",
+        ])
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
+
+        // Explicit --fast-path --sampling-mode fixed is rejected by validate_args().
+        let conflict_fast = Config::try_parse_from([
+            "pubg-highlight-trim",
+            "--fast-path",
+            "--sampling-mode",
+            "fixed",
+        ])
+        .unwrap();
+        assert!(conflict_fast.validate_args().is_err());
+
+        // Explicit --no-fast-path --sampling-mode adaptive is rejected by validate_args().
+        let conflict_no_fast = Config::try_parse_from([
+            "pubg-highlight-trim",
+            "--no-fast-path",
+            "--sampling-mode",
+            "adaptive",
+        ])
+        .unwrap();
+        assert!(conflict_no_fast.validate_args().is_err());
+
+        // Consistent combinations are accepted.
+        let fast_adaptive = Config::try_parse_from([
+            "pubg-highlight-trim",
+            "--fast-path",
+            "--sampling-mode",
+            "adaptive",
+        ])
+        .unwrap();
+        assert!(fast_adaptive.validate_args().is_ok());
+        assert_eq!(fast_adaptive.effective_sampling(), SamplingMode::Adaptive);
+
+        let no_fast_fixed = Config::try_parse_from([
+            "pubg-highlight-trim",
+            "--no-fast-path",
+            "--sampling-mode",
+            "fixed",
+        ])
+        .unwrap();
+        assert!(no_fast_fixed.validate_args().is_ok());
+        assert_eq!(no_fast_fixed.effective_sampling(), SamplingMode::Fixed);
+
+        // --sampling-mode adaptive works independently without --cache-dir or --fast-path.
+        let adaptive_only =
+            Config::try_parse_from(["pubg-highlight-trim", "--sampling-mode", "adaptive"]).unwrap();
+        assert!(adaptive_only.validate_args().is_ok());
+        assert_eq!(adaptive_only.effective_sampling(), SamplingMode::Adaptive);
+        assert_eq!(adaptive_only.effective_cache_dir(&base), None);
+
+        // --cache-dir works independently without --fast-path (keeps fixed sampling).
+        let cache_only =
+            Config::try_parse_from(["pubg-highlight-trim", "--cache-dir", "my-cache"]).unwrap();
+        assert!(cache_only.validate_args().is_ok());
+        assert_eq!(cache_only.effective_sampling(), SamplingMode::Fixed);
+        assert_eq!(
+            cache_only.effective_cache_dir(&base),
+            Some(PathBuf::from("my-cache"))
+        );
+
+        // --fast-path alone enables adaptive sampling and default cache dir.
+        let fast_only = Config::try_parse_from(["pubg-highlight-trim", "--fast-path"]).unwrap();
+        assert!(fast_only.validate_args().is_ok());
+        assert_eq!(fast_only.effective_sampling(), SamplingMode::Adaptive);
+        assert_eq!(
+            fast_only.effective_cache_dir(&base),
+            Some(base.join(".pubg_highlight_trim_cache"))
+        );
     }
 }
