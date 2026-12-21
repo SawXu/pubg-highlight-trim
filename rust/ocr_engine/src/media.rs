@@ -298,6 +298,20 @@ impl SourceVideoFormat {
             color("-color_range", "limited"),
         )
     }
+
+    /// Color metadata flags valid for YUV output streams (`yuv420p`, `yuv420p10le`, `p010le`).
+    /// RGB/GBR matrix coefficients (`gbr`, `rgb`) are invalid for YUV output, and FFmpeg
+    /// rejects `-colorspace gbr` with `EINVAL` (`Undefined constant or missing '(' in 'gbr'`).
+    fn yuv_output_color_options(&self) -> Vec<String> {
+        let mut options = Vec::with_capacity(self.color_options.len());
+        for pair in self.color_options.chunks_exact(2) {
+            if pair[0] == "-colorspace" && matches!(pair[1].as_str(), "gbr" | "rgb") {
+                continue;
+            }
+            options.extend_from_slice(pair);
+        }
+        options
+    }
 }
 
 const NVENC_OPTIONS: &[&str] = &["-preset", "p4", "-rc", "vbr", "-cq", "22", "-b:v", "0"];
@@ -823,7 +837,7 @@ impl FfmpegTools {
                 "tv".into(),
             ]
         } else {
-            format.color_options.clone()
+            format.yuv_output_color_options()
         };
         let codecs = if main10 {
             ["hevc_nvenc", "libx265"]
@@ -1471,5 +1485,93 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(neg_duration, MediaError::VideoUnreadable(_)));
+    }
+
+    #[test]
+    fn yuv_output_color_options_strips_rgb_and_gbr_colorspace() {
+        let gbr = SourceVideoFormat {
+            color_options: vec![
+                "-color_range".into(),
+                "pc".into(),
+                "-colorspace".into(),
+                "gbr".into(),
+                "-color_primaries".into(),
+                "bt709".into(),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            gbr.yuv_output_color_options(),
+            vec!["-color_range", "pc", "-color_primaries", "bt709"]
+        );
+
+        let rgb = SourceVideoFormat {
+            color_options: vec!["-colorspace".into(), "rgb".into()],
+            ..Default::default()
+        };
+        assert!(rgb.yuv_output_color_options().is_empty());
+
+        let yuv = SourceVideoFormat {
+            color_options: vec![
+                "-colorspace".into(),
+                "bt709".into(),
+                "-color_range".into(),
+                "tv".into(),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            yuv.yuv_output_color_options(),
+            vec!["-colorspace", "bt709", "-color_range", "tv"]
+        );
+    }
+
+    #[test]
+    fn trim_clip_handles_rgb_gbr_source_with_libx264() {
+        let Ok(tools) = FfmpegTools::discover(None, None) else {
+            return;
+        };
+        let dir = TempDir::new("gbr-trim");
+        let src = dir.path().join("rgb_source.mp4");
+        let out = dir.path().join("trimmed.mp4");
+        checked(
+            Command::new(&tools.ffmpeg)
+                .args([
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=red:s=64x48:r=10:d=1",
+                    "-c:v",
+                    "libx264rgb",
+                    "-crf",
+                    "0",
+                    "-preset",
+                    "ultrafast",
+                ])
+                .arg(&src),
+            Duration::from_secs(30),
+            false,
+        )
+        .unwrap();
+
+        let format = tools.source_video_format(&src).unwrap();
+        assert!(
+            format
+                .color_options
+                .chunks_exact(2)
+                .any(|pair| pair[0] == "-colorspace" && pair[1] == "gbr"),
+            "expected libx264rgb fixture to report color_space=gbr, got {:?}",
+            format.color_options
+        );
+
+        let codec = tools
+            .trim_clip_with_encoder(&src, &out, 0.0, 0.5, false, false)
+            .unwrap();
+        assert_eq!(codec, "libx264");
+        assert!(out.is_file());
     }
 }

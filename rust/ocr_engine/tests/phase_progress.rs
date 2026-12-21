@@ -358,8 +358,6 @@ mod cli_progress {
                 String::from_utf8_lossy(&result.stderr)
             );
             assert!(has_phase_event(&stdout, phase, "start"), "{stdout}");
-            assert!(!has_phase_event(&stdout, phase, "done"), "{stdout}");
-            assert!(!stdout.contains("SUMMARY "), "{stdout}");
             let rows: Vec<serde_json::Value> = stdout
                 .lines()
                 .filter_map(|l| l.strip_prefix("PROGRESS "))
@@ -371,11 +369,31 @@ mod cli_progress {
                 "failed output is not completed: {rows:?}"
             );
             if phase == "trim" {
+                // Per-clip trim failures are isolated (PR #160): trim finishes with
+                // current=0, merge is skipped (no-clips), and SUMMARY reports
+                // trim_failed_count=1 with exit code 1.
+                assert!(has_phase_event(&stdout, "trim", "done"), "{stdout}");
                 assert!(
-                    !progress_phases(&stdout).contains(&"merge".to_owned()),
-                    "{stdout}"
+                    stdout
+                        .lines()
+                        .filter_map(|l| l.strip_prefix("PROGRESS "))
+                        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+                        .any(|v| v["phase"] == "merge"
+                            && v["event"] == "skipped"
+                            && v["reason"] == "no-clips"),
+                    "failed trim should skip merge with no-clips: {stdout}"
                 );
+                let summary: serde_json::Value = stdout
+                    .lines()
+                    .find_map(|l| l.strip_prefix("SUMMARY "))
+                    .map(|l| serde_json::from_str(l).unwrap())
+                    .unwrap_or_else(|| panic!("expected SUMMARY on trim-failed:\n{stdout}"));
+                assert_eq!(summary["trim_failed_count"], 1, "{summary}");
+                assert_eq!(summary["partial"], true, "{summary}");
             } else {
+                // Merge failure is a global fatal error: no done event and no SUMMARY.
+                assert!(!has_phase_event(&stdout, phase, "done"), "{stdout}");
+                assert!(!stdout.contains("SUMMARY "), "{stdout}");
                 assert!(has_phase_event(&stdout, "trim", "done"), "{stdout}");
             }
         }
