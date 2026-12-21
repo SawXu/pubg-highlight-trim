@@ -64,8 +64,13 @@ See [profile metadata](profile-schema.md) for requested versus effective counts.
 
 ## Invariants and GUI compatibility
 
-- `0 <= current <= total`; failed or cancelled work must not emit phase done.
-  A completed earlier phase may remain done if a later phase fails.
+- `0 <= current <= total`; fatal phase failures or cancellation must not emit
+  phase done. A completed earlier phase may remain done if a later phase fails.
+- Individual clip trim failures are isolated: failed clips do not increment
+  `current`, but the trim phase still emits `done` and the run emits `SUMMARY`
+  with `trim_failed_count` and `partial:true`. If merge is enabled and no clips succeed, merge emits
+  only `skipped` with reason `no-clips`. A fatal merge failure emits neither
+  `merge/done` nor `SUMMARY`.
 - A skipped phase is terminal, not an active encoder or merge operation.
 - GUI displays phase, worker count (including `0` and `1`), running/completed/
   skipped state, and a checkmark only for completed stages.
