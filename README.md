@@ -49,7 +49,7 @@ The shell communicates with the independent CLI through argument arrays, standar
 
 ### GUI troubleshooting
 
-- **CLI not found / unavailable**: confirm that the complete `cli\pubg-highlight-trim.exe` bundle is present beside `pubg-highlight-trim-ui.exe`. Do not copy only the UI executable. Rebuild the development layout if necessary.
+- **CLI not found / unavailable**: confirm that the complete `cli\pubg-highlight-trim.exe` bundle is present beside `pubg-highlight-trim-native-ui.exe`. Do not copy only the UI executable. Rebuild the development layout if necessary.
 - **The run fails immediately**: verify that the input path exists, multi-select contains only MP4 files, the output folder is writable, and expert numeric fields are non-negative (`jobs` must be `auto` or a positive integer). Expand the log and note the CLI exit code.
 - **No matching events**: check the selected detection target and game language, try **Auto** or **Full** scan, and confirm the files are original NVIDIA Highlight clips rather than unsupported replay-perspective files. Use **Scan only** to inspect `检测与裁剪记录.csv`/`candidate_events.csv` before creating videos.
 

@@ -4,6 +4,11 @@
 
 Accepted
 
+> [!NOTE]
+> **Rust 迁移后的代码指针**：本文原始基准脚本 `scripts/bench_frame_read.py` 与 Python `pipeline.py` 已在 Rust 迁移后移除（参见 `docs/python-retirement-audit.md`）。本 ADR 的决策保持不变，现行 Rust 对应实现为：
+> - 逐帧 `ffmpeg -ss` 软件解码与失败永久回退：`FfmpegFrameSource::read_at` / `decode` / `grab`（`rust/ocr_engine/src/media.rs`）。
+> - `PUBG_HIGHLIGHT_TRIM_FFMPEG_HWACCEL` 可选环境变量读取：`rust/ocr_engine/src/scan_adapter.rs`。
+
 ## Context
 
 Ticket #52 asked to bring AV1 OCR scan time near H.264 levels via hardware

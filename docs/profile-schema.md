@@ -37,9 +37,11 @@ The explicit freeze is **before final timing JSON serialization, file writes and
 stdout emission**. These final emissions (including summary serialization) are
 excluded from both reporting and total; timing one's own final serialization
 recursively is impossible. CSV writing and ordinary report preparation are
-included. `summary.profile_total_sec` uses this same frozen total. Failed or
-cancelled runs retain existing error/cleanup behavior; no partial success profile
-is promised.
+included. `summary.profile_total_sec` uses this same frozen total. If a run
+fails or is cancelled after entering the reporting path (for example during
+Trim), best-effort partial CSV, `profile.json`, and `summary.json` files are
+written with `"partial": true` and `"failure_reason"`, and any `-y` overwrite
+backup directory is preserved.
 
 ## Nested measurements and work
 
@@ -98,8 +100,14 @@ is presented as current OCR work.
 `runtime` records OCR worker capacity and the launched current OCR worker pool
 (`ocr_workers_active`, zero on all-cache-hit runs), effective per-worker OCR
 threads, requested/effective Trim concurrency, provider mode, strict validation, scan/gate
-settings, dry-run and per-source effective scanner configs keyed only by source
-index. Cache enabled/hits/misses remain under `cache`. `source_codec_counts`
+settings (including effective `brightness_gate_mode`), dry-run and per-source effective scanner configs keyed only by source
+index. Cache enabled/hits/misses/write failures remain under `cache` (`cache.write_failures`
+and `summary.cache_write_failures` count non-fatal cache write failures). `counts.duplicate_inputs_removed`
+(and `summary.duplicate_inputs_removed`) records deduplicated input paths. `scan_panic_count`
+and `scan_panics` (in both `profile.json` and `summary.json`) record caught scan worker panics.
+In `summary.json`, `candidate_csv_requested` and `candidate_csv_used` distinguish the explicitly
+requested path from the resolved candidate CSV (legacy `candidate_csv` remains compatible).
+`source_codec_counts`
 counts inputs (including cached ones); failed diagnostic probes count as
 `unknown` and cannot change source readability classification.
 
@@ -145,16 +153,35 @@ not removed or made optional. `runtime.trim_encoder` records `capability`
 `production_fallbacks`. Reasons never contain native stderr or private paths.
 
 Before the first real Trim task, one bounded (15-second) FFmpeg child encodes a
-generated 320×240 source into owned staged MP4 using the production h264_nvenc
+generated 320×240 source into owned staged MP4 using the `h264_nvenc`
 p4/vbr/cq22/b:v0 options and faststart. Staging is removed on success, failure,
 timeout and cancellation. No private source is needed. The result is cached in
 that run's encoder instance, not globally; dry-run/no-clips remain `not_probed`.
-Failed capability selects libx264 without retrying NVENC for every clip. A
-successful capability retains production NVENC-first and software fallback on
-real production failures. Cancellation is propagated, never interpreted as
-unavailable capability or an invitation to retry software.
 
-Capability time is included in wall-clock `stages.trim`, but excluded from every
-clip's encode/total and CSV `TrimSeconds`; it appears **only** in the separate
-`runtime.trim_encoder.probe_seconds` nested measurement. Task totals exclude
-capability discovery; stage Trim also includes orchestration/decision work.
+Production trimming (`trim_clip_with_encoder` in `rust/ocr_engine/src/media.rs`)
+first probes each source's video stream via `source_video_format()` (FFprobe) to
+detect 10-bit pixel formats and HDR transfer characteristics (`smpte2084` /
+`arib-std-b67`):
+
+- Preserved HDR (`--preserve-hdr`) and 10-bit SDR select HEVC Main 10:
+  `hevc_nvenc` when NVENC capability is `available`, falling back to `libx265`.
+- 8-bit SDR and tone-mapped HDR (default when `--preserve-hdr` is off) select
+  8-bit H.264 High: `h264_nvenc` when NVENC capability is `available`, falling
+  back to `libx264`.
+
+Failed capability skips NVENC and selects the matching software encoder
+(`libx265` or `libx264`) without retrying NVENC for every clip. A successful
+capability retains production NVENC-first and software fallback on real
+production failures (`production_fallbacks` counts both `libx264` and `libx265`
+fallbacks). Cancellation is propagated, never interpreted as unavailable
+capability or an invitation to retry software.
+
+Capability probe time is included in wall-clock `stages.trim`, but excluded from
+every clip's encode/total and CSV `TrimSeconds`; it appears **only** in the
+separate `runtime.trim_encoder.probe_seconds` nested measurement. By contrast,
+per-clip `source_video_format()` runs inside `trim_clip_with_encoder`, so its
+FFprobe duration is included in each clip's `encode_seconds`,
+`aggregates.trim_encode_seconds_sum`, CSV `TrimSeconds`, and wall-clock
+`stages.trim` (separate from post-encode `output_probe_seconds`). Task totals
+exclude capability discovery; stage Trim also includes orchestration/decision
+work.
