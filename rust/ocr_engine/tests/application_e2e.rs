@@ -852,40 +852,65 @@ fn verbose_scan_failure_preserves_initialized_provider_diagnostics() {
 
 // Native marker wrappers exercise the actual CLI subprocess diagnostic boundary.
 fn media_wrapper(root: &Path, name: &str) -> PathBuf {
+    let tools = pubg_ocr_engine::media::FfmpegTools::discover(None, None)
+        .expect("discover real ffmpeg/ffprobe for media_wrapper");
+    let is_probe = name.contains("probe") || name.contains("dimension-bad");
+    let real_tool = if is_probe {
+        &tools.ffprobe
+    } else {
+        &tools.ffmpeg
+    };
+    let version_out = Command::new(real_tool)
+        .arg("-version")
+        .output()
+        .expect("query real tool -version for media_wrapper");
+    assert!(
+        version_out.status.success(),
+        "real tool -version failed: {}",
+        String::from_utf8_lossy(&version_out.stderr)
+    );
+    let version_line = String::from_utf8_lossy(&version_out.stdout)
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_owned();
     let source = root.join("wrapper.rs");
     let binary = root.join(format!("{name}.exe"));
-    fs::write(&source, r#"
-        fn main() {
+    fs::write(
+        &source,
+        format!(
+            r#"
+        fn main() {{
             use std::io::Write;
             let name=std::env::current_exe().unwrap().file_stem().unwrap().to_string_lossy().into_owned();
-            if std::env::args().any(|a| a == "-version") {
-                if name.contains("probe") || name.contains("dimension-bad") {
-                    println!("ffprobe version 7.1");
-                } else {
-                    println!("ffmpeg version 7.1");
-                }
+            if std::env::args().any(|a| a == "-version") {{
+                println!("{{}}", {version_line:?});
                 return;
-            }
-            if name.contains("dimension-bad") {
-                if std::env::args().any(|a|a.contains("width,height")) {eprintln!("changed human diagnostic format");std::process::exit(1);}
+            }}
+            if name.contains("dimension-bad") {{
+                if std::env::args().any(|a|a.contains("width,height")) {{eprintln!("changed human diagnostic format");std::process::exit(1);}}
                 println!("1");return;
-            }
-            if name.contains("decode-bad") {eprintln!("changed human diagnostic format");std::process::exit(1);}
-            if name.contains("other") { eprintln!("PROBE_FAILURE_MARKER"); std::process::exit(7); }
-            if name.contains("hang") { std::thread::sleep(std::time::Duration::from_secs(90)); return; }
+            }}
+            if name.contains("decode-bad") {{eprintln!("changed human diagnostic format");std::process::exit(1);}}
+            if name.contains("other") {{ eprintln!("PROBE_FAILURE_MARKER"); std::process::exit(7); }}
+            if name.contains("hang") {{ std::thread::sleep(std::time::Duration::from_secs(90)); return; }}
             let args:Vec<_>=std::env::args_os().skip(1).collect();
-            if name.contains("probe") {
+            if name.contains("probe") {{
                 eprintln!("PROBE_SUCCESS_MARKER");
-            } else if args.iter().any(|a|a=="h264_nvenc") {
+            }} else if args.iter().any(|a|a=="h264_nvenc") {{
                 eprintln!("NVENC_FALLBACK_MARKER"); std::process::exit(1);
-            } else { eprintln!("FFMPEG_SUCCESS_MARKER"); }
-            let tool=if name.contains("probe"){"ffprobe.exe"}else{"ffmpeg.exe"};
+            }} else {{ eprintln!("FFMPEG_SUCCESS_MARKER"); }}
+            let tool=if name.contains("probe"){{"ffprobe.exe"}}else{{"ffmpeg.exe"}};
             let out=std::process::Command::new(std::path::PathBuf::from(std::env::var_os("WRAPPER_REAL_TOOLS").unwrap()).join(tool)).args(args).output().unwrap();
             std::io::stdout().write_all(&out.stdout).unwrap();
             std::io::stderr().write_all(&out.stderr).unwrap();
             std::process::exit(out.status.code().unwrap_or(1));
-        }
-    "#).unwrap();
+        }}
+    "#
+        ),
+    )
+    .unwrap();
     assert!(Command::new("rustc")
         .arg(source)
         .arg("-o")
