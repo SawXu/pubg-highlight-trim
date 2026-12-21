@@ -1212,7 +1212,7 @@ mod windows_app {
                         .items_center()
                         .justify_between()
                         .child(
-                            text("v0.4.1 · PUBG Highlight Trim · Native UI (NSH)")
+                            text("v0.5.0 · PUBG Highlight Trim · Native UI (NSH)")
                                 .text_size(px(11.0))
                                 .text_color(t.footer_text),
                         ),
