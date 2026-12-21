@@ -58,7 +58,7 @@ fn legacy_positive_infinity_is_not_silently_changed_to_json_null() {
             .unwrap();
         assert_eq!(
             run.status.code(),
-            Some(2),
+            Some(3),
             "{}",
             String::from_utf8_lossy(&run.stderr)
         );

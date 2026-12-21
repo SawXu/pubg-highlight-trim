@@ -419,7 +419,7 @@ mod cli_progress {
             let stdout = String::from_utf8_lossy(&result.stdout);
             assert_eq!(
                 result.status.code(),
-                Some(2),
+                Some(3),
                 "{stdout}\n{}",
                 String::from_utf8_lossy(&result.stderr)
             );

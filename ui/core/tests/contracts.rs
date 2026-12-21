@@ -68,22 +68,41 @@ fn independent_ocr_trim_jobs_and_all_switches_reach_cli() {
 fn exit_codes_require_summary_and_cancellation_has_priority() {
     for (code, summary, expected) in [
         (0, None, "failed"),
-        (2, None, "failed"),
         (1, Some(r#"{"included_count":2}"#), "failed"),
+        (2, None, "failed"),
+        (2, Some(r#"{"included_count":2}"#), "failed"),
+        (3, None, "failed"),
+        (4, None, "failed"),
         (0, Some(r#"{}"#), "no-events"),
         (
-            2,
+            3,
+            Some(r#"{"source_count":2,"included_count":0}"#),
+            "no-events",
+        ),
+        (
+            3,
+            Some(r#"{"source_count":2,"unreadable_count":1}"#),
+            "partial-unreadable",
+        ),
+        (
+            4,
             Some(r#"{"source_count":2,"unreadable_count":2}"#),
             "all-unreadable",
         ),
         (0, Some(r#"{"included_count":3}"#), "success"),
+        (130, None, "cancelled"),
+        (130, Some(r#"{"included_count":1}"#), "cancelled"),
     ] {
         let mut s = RunState::default();
         if let Some(v) = summary {
             s.line(&format!("SUMMARY {v}"), false)
         }
         s.finish(code, false, None);
-        assert_eq!(s.outcome.as_deref(), Some(expected));
+        assert_eq!(
+            s.outcome.as_deref(),
+            Some(expected),
+            "code={code} summary={summary:?}"
+        );
         s.finish(code, true, None);
         assert_eq!(s.outcome.as_deref(), Some("cancelled"));
     }

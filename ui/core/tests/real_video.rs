@@ -195,7 +195,7 @@ fn real_video_shell_matches_direct_cli_decisions_records_and_decoded_media() {
         .output()
         .unwrap();
     assert!(
-        matches!(result.status.code(), Some(0 | 2)),
+        matches!(result.status.code(), Some(0 | 3)),
         "direct CLI failed: {}",
         String::from_utf8_lossy(&result.stderr)
     );

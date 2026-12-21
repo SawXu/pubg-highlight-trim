@@ -382,7 +382,7 @@ fn assert_controlled_workers(f: &Fixture) {
 fn no_planned_clips_never_probe_nvenc() {
     let f = Fixture::with_detections(&[], [vec![], vec![]]);
     let out = f.command().output().unwrap();
-    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(out.status.code(), Some(3));
     assert!(!f.root.join("capability.log").exists());
     assert!(!f.root.join("encode.log").exists());
 }
@@ -990,7 +990,7 @@ fn trim_worker_profile_reports_effective_count_for_zero_or_one_planned_task() {
         };
         let f = Fixture::with_detections(&[], [detections, vec![]]);
         let out = f.command().args(["--trim-jobs", "2"]).output().unwrap();
-        assert_eq!(out.status.code(), Some(if count == 0 { 2 } else { 0 }));
+        assert_eq!(out.status.code(), Some(if count == 0 { 3 } else { 0 }));
         let p: Value =
             serde_json::from_slice(&fs::read(f.root.join("out/profile.json")).unwrap()).unwrap();
         assert_eq!(p["runtime"]["trim_workers"], count);

@@ -32,7 +32,11 @@ fn main() -> ExitCode {
         Ok(code) => ExitCode::from(code),
         Err(e) => {
             eprintln!("ERROR {e}");
-            ExitCode::from(1)
+            if pubg_ocr_engine::cancellation::is_cancelled() {
+                ExitCode::from(pubg_ocr_engine::cancellation::EXIT_CODE_CANCELLED)
+            } else {
+                ExitCode::from(1)
+            }
         }
     }
 }

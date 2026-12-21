@@ -181,7 +181,7 @@ fn blank_and_unreadable_sources_are_distinct_and_exit_two() {
     ]);
     assert_eq!(
         o.status.code(),
-        Some(2),
+        Some(3),
         "{}",
         String::from_utf8_lossy(&o.stderr)
     );
@@ -225,7 +225,7 @@ fn candidate_discovery_enables_fast_scan_but_multikill_and_match_end_force_full_
     ]);
     assert_eq!(
         o.status.code(),
-        Some(2),
+        Some(3),
         "{}",
         String::from_utf8_lossy(&o.stderr)
     );
@@ -274,7 +274,7 @@ fn provider_actual_and_fallback_are_recorded_without_polluting_lifecycle_output(
         .unwrap();
     assert_eq!(
         o.status.code(),
-        Some(2),
+        Some(3),
         "{}",
         String::from_utf8_lossy(&o.stderr)
     );
@@ -401,7 +401,7 @@ fn cached_empty_detection_with_failed_probe_is_still_an_unreadable_source() {
     let o = invoke(&args);
     assert_eq!(
         o.status.code(),
-        Some(2),
+        Some(4),
         "{}",
         String::from_utf8_lossy(&o.stderr)
     );
@@ -1052,7 +1052,7 @@ b.mp4,0.2
             .unwrap();
         assert_eq!(
             out.status.code(),
-            Some(2),
+            Some(3),
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
@@ -1139,7 +1139,7 @@ fn cli_dimensions_and_decode_unreadable_remain_skips_with_arbitrary_native_diagn
             .unwrap();
         assert_eq!(
             out.status.code(),
-            Some(2),
+            Some(4),
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
@@ -1174,7 +1174,7 @@ fn cache_write_failure_is_non_fatal_and_recorded() {
     ]);
     assert_eq!(
         out.status.code(),
-        Some(2),
+        Some(3),
         "stdout={}\nstderr={}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
@@ -1208,7 +1208,7 @@ fn cache_write_failure_is_non_fatal_and_recorded() {
         "-o",
         out_verbose_dir.to_str().unwrap(),
     ]);
-    assert_eq!(out_verbose.status.code(), Some(2));
+    assert_eq!(out_verbose.status.code(), Some(3));
     assert_eq!(summary(&out_verbose)["cache_write_failures"], 1);
     let stderr_text = String::from_utf8_lossy(&out_verbose.stderr);
     assert!(

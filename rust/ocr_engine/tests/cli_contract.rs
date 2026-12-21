@@ -191,7 +191,10 @@ fn issue66_lifecycle_contract_invariants() {
     let lc = &baseline["lifecycle_contract"];
     assert_eq!(lc["included_exit"].as_i64(), Some(0));
     assert_eq!(lc["runtime_error_exit"].as_i64(), Some(1));
-    assert_eq!(lc["normal_no_match_exit"].as_i64(), Some(2));
+    assert_eq!(lc["usage_error_exit"].as_i64(), Some(2));
+    assert_eq!(lc["normal_no_match_exit"].as_i64(), Some(3));
+    assert_eq!(lc["all_unreadable_exit"].as_i64(), Some(4));
+    assert_eq!(lc["cancelled_exit"].as_i64(), Some(130));
     assert_eq!(lc["profile_prefix"].as_str(), Some("PROFILE "));
     assert_eq!(lc["summary_encoding"].as_str(), Some("UTF-8 JSON"));
     assert_eq!(lc["csv_encoding"].as_str(), Some("UTF-8 BOM"));
@@ -434,16 +437,30 @@ fn cancellation_state_and_check_contract() {
     assert!(!cancellation::is_cancelled());
     assert!(cancellation::check().is_ok());
 
+    cancellation::set_phase(cancellation::CancelPhase::Scan);
     cancellation::request();
 
     assert!(cancellation::is_cancelled());
     let err = cancellation::check().expect_err("check() must error after request()");
     assert!(
-        err.contains("cancelled"),
-        "expected cancellation error message, got: {err}"
+        err.contains("scan"),
+        "expected scan-phase cancellation error message, got: {err}"
     );
+    cancellation::set_phase(cancellation::CancelPhase::Trim);
+    let trim_err = cancellation::check().expect_err("check() must error in trim phase");
+    assert!(
+        trim_err.contains("trim"),
+        "expected trim-phase cancellation error message, got: {trim_err}"
+    );
+    cancellation::set_phase(cancellation::CancelPhase::Archive);
+    let archive_err = cancellation::check().expect_err("check() must error in archive phase");
+    assert!(
+        archive_err.contains("originals were not archived"),
+        "expected archive-phase cancellation error message, got: {archive_err}"
+    );
+    assert_eq!(cancellation::EXIT_CODE_CANCELLED, 130);
     // Calling application::run with an already-cancelled process must fail
-    // (which pubg_highlight_trim::main maps to ExitCode::from(1)).
+    // (which pubg_highlight_trim::main maps to ExitCode::from(130)).
     let cfg = Config::parse_from([
         "pubg-highlight-trim",
         PathBuf::from("nonexistent_for_cancel_test.mp4")

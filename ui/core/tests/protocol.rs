@@ -25,7 +25,7 @@ fn streams_legacy_unknown_and_terminal_semantics() {
         "SUMMARY {\"source_count\":2,\"included_count\":1,\"unreadable_count\":1,\"unknown\":42}",
         false,
     );
-    s.finish(2, false, None);
+    s.finish(3, false, None);
     assert_eq!(s.outcome.as_deref(), Some("partial-unreadable"));
     s.finish(0, true, None);
     assert_eq!(s.outcome.as_deref(), Some("cancelled"));

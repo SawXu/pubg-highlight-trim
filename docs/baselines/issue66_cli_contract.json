@@ -187,7 +187,10 @@
     "third_party_output_default": "suppressed",
     "summary_encoding": "UTF-8 JSON",
     "csv_encoding": "UTF-8 BOM",
-    "normal_no_match_exit": 2,
+    "normal_no_match_exit": 3,
+    "usage_error_exit": 2,
+    "all_unreadable_exit": 4,
+    "cancelled_exit": 130,
     "included_exit": 0,
     "runtime_error_exit": 1
   },

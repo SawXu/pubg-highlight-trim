@@ -152,8 +152,11 @@ OCR 选项（进阶）：
 | 退出码 | 含义 |
 | --- | --- |
 | `0` | 成功：运行完成且至少保留 1 个事件，或输出了 `--help` / `--version` |
-| `1` | 运行时错误：初始化、输入输出、FFmpeg、OCR 或取消等错误（向 stderr 输出 `ERROR ...`） |
-| `2` | 命令行参数解析错误（非法参数或参数冲突，在生成 `summary.json` 前退出），或运行正常完成但保留事件数为 `0`（仍会写入 `summary.json`） |
+| `1` | 运行时错误：初始化、输入输出、FFmpeg、OCR 等错误（向 stderr 输出 `ERROR ...`） |
+| `2` | 用法/参数错误：非法参数、参数冲突或显式 `--candidate-csv` 不存在等（在生成 `summary.json` 前退出） |
+| `3` | 正常完成但无命中事件（`included_count == 0` 且并非全部源不可读；仍会写入 `summary.json`） |
+| `4` | 全部源不可读（`source_count > 0 && unreadable_count == source_count`；仍会写入 `summary.json`） |
+| `130` | 用户中断/取消（Ctrl-C；再次按 Ctrl-C 将强制以 `130` 退出） |
 
 ### 性能、阶段进度与验证
 

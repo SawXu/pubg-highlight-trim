@@ -160,8 +160,11 @@ OCR options (advanced):
 | Code | Meaning |
 | --- | --- |
 | `0` | Success: run completed with at least one included event, or `--help` / `--version` was printed |
-| `1` | Runtime error: initialization, input/output, FFmpeg, OCR, or cancellation error (`ERROR ...` printed to stderr) |
-| `2` | CLI argument parsing error (invalid/conflicting arguments, exits before creating `summary.json`), or run completed normally with `0` included events (`summary.json` is written) |
+| `1` | Runtime error: initialization, input/output, FFmpeg, or OCR error (`ERROR ...` printed to stderr) |
+| `2` | Usage / argument error: invalid or conflicting CLI arguments, or missing explicit `--candidate-csv` (exits before creating `summary.json`) |
+| `3` | Completed normally with no matching events (`included_count == 0` and not all sources unreadable; `summary.json` is written) |
+| `4` | All input sources were unreadable (`source_count > 0 && unreadable_count == source_count`; `summary.json` is written) |
+| `130` | Interrupted / cancelled by user (Ctrl-C; press Ctrl-C a second time to force exit with `130`) |
 
 ### Performance, progress, and validation
 
