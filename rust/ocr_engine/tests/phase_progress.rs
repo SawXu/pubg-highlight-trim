@@ -282,7 +282,7 @@ mod cli_progress {
     /// boundary, without interpreting a failed encode as published progress.
     #[test]
     #[ignore = "requires PUBG_OCR_MODEL_DIR and PUBG_HIGHLIGHT_TRIM_FFMPEG_DIR; synthetic media only"]
-    fn failed_trim_or_merge_never_emits_done_or_summary() {
+    fn isolated_trim_failure_emits_summary_but_fatal_merge_failure_does_not() {
         let root =
             Temp(std::env::temp_dir().join(format!("pubg-phase-fail-{}", std::process::id())));
         fs::create_dir_all(&root.0).unwrap();
@@ -373,16 +373,15 @@ mod cli_progress {
                 // current=0, merge is skipped (no-clips), and SUMMARY reports
                 // trim_failed_count=1 with exit code 1.
                 assert!(has_phase_event(&stdout, "trim", "done"), "{stdout}");
-                assert!(
-                    stdout
-                        .lines()
-                        .filter_map(|l| l.strip_prefix("PROGRESS "))
-                        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
-                        .any(|v| v["phase"] == "merge"
-                            && v["event"] == "skipped"
-                            && v["reason"] == "no-clips"),
-                    "failed trim should skip merge with no-clips: {stdout}"
-                );
+                let merge_rows: Vec<_> = stdout
+                    .lines()
+                    .filter_map(|l| l.strip_prefix("PROGRESS "))
+                    .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+                    .filter(|v| v["phase"] == "merge")
+                    .collect();
+                assert_eq!(merge_rows.len(), 1, "{stdout}");
+                assert_eq!(merge_rows[0]["event"], "skipped", "{stdout}");
+                assert_eq!(merge_rows[0]["reason"], "no-clips", "{stdout}");
                 let summary: serde_json::Value = stdout
                     .lines()
                     .find_map(|l| l.strip_prefix("SUMMARY "))
