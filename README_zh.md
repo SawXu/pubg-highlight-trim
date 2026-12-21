@@ -28,7 +28,7 @@ Windows 平台命令行工具，基于 OCR 事件对 PUBG 的 NVIDIA Highlight�
 
 ### 图形界面
 
-完成开发构建后，双击 `dist\pubg-highlight-trim-ui\pubg-highlight-trim-ui.exe` 启动。窗口顶部会先检查并显示 CLI 版本；若提示“未找到 CLI”，请确认 `cli` 文件夹与 UI exe 位于同一目录，且其中存在 `cli\\pubg-highlight-trim.exe`。
+完成开发构建后，双击 `dist\pubg-highlight-trim-native-ui\pubg-highlight-trim-native-ui.exe` 启动。窗口顶部会先检查并显示 CLI 版本；若提示“未找到 CLI”，请确认 `cli` 文件夹与 UI exe 位于同一目录，且其中存在 `cli\\pubg-highlight-trim.exe`。
 
 主要操作如下：
 
@@ -240,7 +240,7 @@ Release 构建会在 app bundle 内的 `vendor/ffmpeg` 下打包 `ffmpeg.exe` �
 
 ## 常见故障排查
 
-- **GUI 提示缺少 CLI**：确认开发布局中 `pubg-highlight-trim-ui.exe` 与完整 `cli` 文件夹并列；不要只复制 UI exe。必要时重新构建开发布局。
+- **GUI 提示缺少 CLI**：确认开发布局中 `pubg-highlight-trim-native-ui.exe` 与完整 `cli` 文件夹并列；不要只复制 UI exe。必要时重新构建开发布局。
 - **CLI 启动失败或运行失败**：展开 GUI 的“运行记录”查看 `ERR` 行和退出码。命令行用户可加 `--verbose` 重试；确认输入路径存在、输出目录可写，并避免让合并文件覆盖输入视频。
 - **没有匹配事件**：确认输入是 NVIDIA Highlight 原始源文件而非“淘汰画面/击倒画面”回放文件；检查游戏语言和检测目标是否正确。可先用“仅扫描”或 CLI 的 `--scan-mode full` 生成 `candidate_events.csv`，必要时使用 `--no-brightness-gate` 或调整 `--roi`。
 - **OCR 模型或 FFmpeg 不可用**：优先使用官方 release 包（其中已捆绑模型和 `vendor/ffmpeg`）。源码运行时按“ffmpeg”章节配置 `--ffmpeg`/`--ffprobe` 或 `PUBG_HIGHLIGHT_TRIM_FFMPEG_DIR`，并在构建/准备阶段显式下载并校验模型；应用运行时不会联网下载模型。

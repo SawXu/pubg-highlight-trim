@@ -1,5 +1,8 @@
 # CLI acceptance 为什么需要 7–10 分钟
 
+> [!NOTE]
+> **历史调查记录（已过时）**：本文基于早期提交 `e80c0db`（#76 / PR #77）撰写，文中引用的文件行号及“CI 使用 debug CLI 运行验收测试”的结论均已过时。现行 `.github/workflows/windows-assurance.yml` 已统一使用 `--release` 运行全部 CLI 验收测试，且应用已加入模型 manifest SHA-256 校验缓存。保留本文仅作历史性能分析参考。
+
 调查范围：#76 / PR #77，源代码基线 `e80c0db`。只调查，未改应用、workflow 或测试。以下区分托管 runner 测量、本地对照和源码推断。
 
 ## 1. 实际时间花在哪里
