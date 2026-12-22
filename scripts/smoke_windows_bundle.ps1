@@ -199,7 +199,7 @@ try {
         $scanOutput = @(& $exe @args 2>&1)
         $scanExit = $LASTEXITCODE
         $scanOutput | ForEach-Object { Write-Host $_ }
-        if ($scanExit -ne 0 -and $scanExit -ne 2) { throw "Rust application CLI smoke failed (exit $scanExit)" }
+        if ($scanExit -ne 0 -and $scanExit -ne 3) { throw "Rust application CLI smoke failed (exit $scanExit)" }
         $summary = Get-ChildItem -LiteralPath $outputDir -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -ieq 'summary.json' } | Select-Object -First 1
         $summaryData = $null
         if ($summary) {
